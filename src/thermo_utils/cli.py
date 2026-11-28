@@ -15,6 +15,7 @@ from rich.text import Text
 
 from thermo_utils import (
     __version__, activity, calcs, cycles, drawing, equations, hx, plots, properties, psychro, settings, steplog, substances,
+    sweep,
 )
 from thermo_utils.result import harmonize
 from thermo_utils.units import num
@@ -117,8 +118,9 @@ def _grid(headers, rows, cols):
 
 def show_table(heading, headers, rows):
     """Split the columns over stacked tables when they do not fit."""
-    lead = [i for i, h in enumerate(headers) if h in _LEAD]
+    lead = [i for i, h in enumerate(headers) if h in _LEAD] or [0]
     rest = [i for i in range(len(headers)) if i not in lead]
+    grids = [_grid(headers, rows, lead)]
     for parts in range(1, len(rest) + 1):
         size = -(-len(rest) // parts)
         chunks = [rest[i:i + size] for i in range(0, len(rest), size)]
@@ -138,19 +140,28 @@ def show_result(res, calc=None):
         show_equations(equations.for_calc(calc.id, res.model) + res.equations)
     if res.pair:
         show_pair(res.pair)
+    if res.sections_first:
+        _show_sections(res)
     for heading, headers, rows in res.tables:
         show_table(heading, headers, rows)
+    if not res.sections_first:
+        _show_sections(res)
+    if res.diagram:
+        show_diagram(res.diagram)
+    for note in res.notes:
+        console.print(f"[yellow]• {note}[/yellow]")
+
+
+def _show_sections(res):
     for heading, rows in res.sections:
+        if not rows:
+            continue
         table = Table(show_header=False, box=None, padding=(0, 2))
         table.add_column(style="bold")
         table.add_column()
         for label, value, *given in rows:
             table.add_row(label, Text(value, style=ACCENT if given and given[0] else None))
         console.print(Panel(table, title=f"[b]{heading}[/b]", title_align="left", border_style=ACCENT))
-    if res.diagram:
-        show_diagram(res.diagram)
-    for note in res.notes:
-        console.print(f"[yellow]• {note}[/yellow]")
 
 
 def show_diagram(d):
@@ -187,11 +198,13 @@ def _footer(res):
     return f"model: {res.model}" if res.model else ""
 
 
-def save_plot(res, open_it=True):
+def save_plot(res, open_it=True, ask=False):
     factory = _plot_factory(res)
     if factory is None:
         console.print("[yellow]No plot for this result.[/yellow]")
         return
+    if ask and len(res.plot_y) > 1:
+        res.y = select("Plot y", [(k, "") for k in res.plot_y], res.y)
     name = res.plot_name if res.plot is not None and res.plot_name != "plot" else res.title
     with console.status("Plotting..."):
         png, data = plots.save(factory, name, _footer(res))
@@ -705,6 +718,14 @@ def run_interactive(calc):
 
 
 def compute(calc, kwargs):
+    """Run a calculation (or a sweep of one input)."""
+    name = sweep.find(kwargs)
+    if name:
+        return sweep.run(calc, kwargs, name, _compute)
+    return _compute(calc, kwargs)
+
+
+def _compute(calc, kwargs):
     """Run a calculation and keep its step log."""
     steplog.start()
     try:
@@ -758,7 +779,7 @@ def after_result(res):
             if pick == DETAILS:
                 show_log(res)
             elif pick == PLOT:
-                save_plot(res)
+                save_plot(res, ask=True)
             else:
                 save_csv(res)
         except Exception as exc:
@@ -967,6 +988,7 @@ def run(
     v_unit: str = typer.Option(None, "--V-unit", help="Display unit for molar volume"),
     decimals: int = typer.Option(None, "--decimals", help="Minimum decimal places shown (2-8, default 4)"),
     details: bool = typer.Option(False, "--details", help="Print the step-by-step calculation log"),
+    y: str = typer.Option(None, "--y", help="Sweep: output on the plot y axis (default eta or COP)"),
 ):
     """Run one calculation without the menu."""
     given = {}
@@ -1013,6 +1035,10 @@ def run(
         if given:
             raise ValueError(f"Unknown inputs: {', '.join(given)}")
         res = compute(calc, kwargs)
+        if y is not None:
+            if not res.plot_y:
+                raise ValueError("--y needs a sweep (e.g. T1=100:50:300C)")
+            res.y = sweep.match_y(res, y)
     except Exception as exc:
         console.print(f"[red]Error: {exc}[/red]")
         raise typer.Exit(1)

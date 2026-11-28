@@ -18,6 +18,9 @@ class Result:
     tables: list = field(default_factory=list)
     diagram: dict | None = None
     log: list = field(default_factory=list)
+    sections_first: bool = False
+    plot_y: list = field(default_factory=list)
+    y: str | None = None
 
     def section(self, heading, rows=None):
         self.sections.append((heading, list(rows or [])))
