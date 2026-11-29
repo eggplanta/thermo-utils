@@ -99,7 +99,7 @@ def _split_keys(points, ok, key):
             continue
         seen = [p.get(k) if p else None for p in points]
         values = [v for v, p in zip(seen, points) if p is not None]
-        same = all(v is not None and v[0] == values[0][0] for v in values)
+        same = all(v is not None and v[:2] == values[0][:2] for v in values)
         (const if same else vary).append(k)
     return const, vary
 
@@ -122,7 +122,7 @@ def flatten(res):
     if res.pair:
         for state, rows in (("1", res.pair[0]), ("2", res.pair[2])):
             for label, text, *given in rows:
-                for q, v, u in _expand(label, text):
+                for q, v, u in _rows(label, text):
                     put(f"{q} ({state})", (v, u, bool(given and given[0])))
     for heading, headers, rows in res.tables:
         for cells in rows:
@@ -137,7 +137,7 @@ def flatten(res):
                 put(_item_key(q.strip(), item), (value, unit or u, bool(given)), heading)
     rows = [(heading, q, (v, u, bool(given and given[0])))
             for heading, section in res.sections for label, text, *given in section
-            for q, v, u in _expand(label, text)]
+            for q, v, u in _rows(label, text)]
     names = {}
     for _, q, _ in rows:
         names.setdefault(short(q), set()).add(q)
@@ -145,6 +145,22 @@ def flatten(res):
         s = short(q)
         put(s if len(names[s]) == 1 and s not in out else q, value, heading)
     return out
+
+
+def _rows(label, text):
+    for q, v, u in _expand(label, text):
+        yield from _parts(q, v, u) if "," in u else [(q, v, u)]
+
+
+def _parts(label, v, u):
+    """'ΔT1, ΔT2 (ends)' = '12 K, 16 K' -> two rows; other composites stay whole."""
+    text = f"{v} {u}"
+    names, _, tail = label.partition(" (")
+    names, values = names.split(", "), [_split(t) for t in text.split(", ")]
+    if len(names) == len(values) and all(_is_number(x) for x, _ in values):
+        suffix = f" ({tail}" if tail else ""
+        return [(n + suffix, x, y) for n, (x, y) in zip(names, values)]
+    return [(label, text, "")]
 
 
 def _item_key(q, item):
