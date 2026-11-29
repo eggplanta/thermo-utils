@@ -58,6 +58,8 @@ thermo-utils humid-air T=35C RH=40%
 thermo-utils air-process dehumidify T1=30C RH1=80% V1=10m3/min T2=14C RH2=100%
 thermo-utils diagram ethanol,water P=1atm --plot
 thermo-utils rankine P1=10kPa P3=8.6MPa T3=500C --plot --csv   # P-v and T-s plots + result table
+thermo-utils rankine P1=10kPa P3=1:1:10MPa T3=500C --plot   # sweep: η vs P3
+thermo-utils state water "T=100;200;300C" P=1bar              # sweep over a list (quoted: ; ends a shell command)
 thermo-utils gibbs CH4,H2O,CO,CO2,H2 T=1000 P=1 feed=CH4=2,H2O=3
 thermo-utils list           # every calculation and its inputs
 thermo-utils info ammonia   # databank values of a substance
@@ -68,6 +70,7 @@ thermo-utils config         # create, check and locate the settings file
 - **Substances:** English names, formulas or CAS numbers (`water`, `H2O`, `7732-18-5`), right after the calculation name. `air` is available as a pseudo-pure fluid (reference EOS of Lemmon et al., 2000), and so are the refrigerant blends R410A, R404A, R407C and R507A. Refrigerants can also be typed by R number (`R-32`, `R744`, `R290`). Mixtures are comma separated (`ethanol,water`).
 - **Devices:** `pump`, `compressor`, `turbine` and `valve` are shortcuts for `device kind=...`.
 - **Cycles:** give any values that fix the cycle (states `T1`...`P4`, `v`, `u`, `h`, `s`, `x`, or results like `r`, `rp`, `rc`, `q_in`, `w_net`, `eta`, `mep`, `Wdot`) and the rest is solved. Energies default to kJ/kg; `--E-unit kJ/mol` (and `--V-unit L/mol`) shows them per mole. Gas cycles use Cp(T); `k=1.4` switches to the cold air-standard.
+- **Sweep:** give one numeric input as `start:step:stop` (`P3=1:1:10MPa`) or as a list separated by `;` (`T=0;10;25C`, in quotes on the command line), with the unit at the end, and the calculation runs once per value (up to 20). The result shows the values that stay the same in a **Constant** box, then a table with the swept input first and every result that changes; a point that fails shows "—" and the reason is noted. **Plot** draws a result against the swept input: η by default (COP for refrigeration), or any other picked from the list (`--y w_net` on the command line). Works in the menu too: type the range in any numeric field.
 - **Plot and Table (CSV):** after a result, **Plot** saves a PNG (with a CSV of the curve data) and **Table (CSV)** saves every computed value as `section, item, quantity, value, unit`; both open in the default app. Plots exist for cycles, devices, property changes, phase diagrams and the other calculations where a curve helps. Files go to the cache folder (`~/.cache/thermo-utils`, or `$THERMO_UTILS_PLOTS`), which keeps the latest 100. On the command line: `--plot`, `--csv`, and `--no-open` to only save.
 - **Details:** after a result, **Show details** opens the step-by-step calculation, like a worked exercise: formulas, substituted values and the result of each step, iterations included (↑/↓ scroll, q goes back). On the command line, add `--details`.
 - **Decimals:** results keep 6 significant figures with at least 4 decimal places (up to 10 significant figures), so `642.12` shows as `642.1203`. Change the minimum (2–8) in the menu (`u`) or with `--decimals N`. Values you type stay as typed.
