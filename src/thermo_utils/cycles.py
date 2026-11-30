@@ -1,8 +1,8 @@
-"""Cycles (Otto, Diesel, Brayton, Rankine, vapor-compression refrigeration) and single steps, solved from any data."""
+"""Power cycles (with reheat or regeneration), refrigeration and single steps, solved from any data."""
 
 import itertools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Callable
 
@@ -523,6 +523,165 @@ def refrigeration(f, p):
     return out
 
 
+# Reheat and regeneration
+
+def _steam_pump(f, st, p_out, eta, a, b):
+    hs = f.h_ps(p_out, st["s"])
+    h = st["h"] + (hs - st["h"]) / eta
+    log.line("Isentropic: h{}s = h(P{}, s = s{}) = {}", b, b, a, q(hs, E))
+    if eta != 1.0:
+        log.line("h{} = h{} + (h{}s − h{})/η_p = {} + ({} − {}) / {} = {}", b, a, b, a, q(st["h"], E), q(hs, E),
+                 q(st["h"], E), num(eta), q(h, E))
+    s = f.state_ph(p_out, h)
+    _log_state(b, s, f"from P{b}, h{b}")
+    return s
+
+
+def _steam_turbine(f, st, p_out, eta, a, b):
+    hs = f.h_ps(p_out, st["s"])
+    xs = f.quality(p_out, hs)
+    log.line("Isentropic: s{}s = s{} = {}  ->  h{}s = h(P{}, s{}) = {}, x{}s = {}", b, a, q(st["s"], S), b, b, a,
+             q(hs, E), b, _quality_text(xs))
+    h = st["h"] - eta * (st["h"] - hs)
+    if eta != 1.0:
+        log.line("h{} = h{} − η_t(h{} − h{}s) = {} − {} × ({} − {}) = {}", b, a, a, b, q(st["h"], E), num(eta),
+                 q(st["h"], E), q(hs, E), q(h, E))
+    s = f.state_ph(p_out, h)
+    _log_state(b, s, f"from P{b}, h{b}")
+    return s, xs
+
+
+def rankine_reheat(f, p):
+    _log_basis(f)
+    p1, p3, p4 = p["P1"], p["P3"], p["P4"]
+    if not p1 < p4 < p3:
+        raise ValueError("the reheat pressure P4 must be between the condenser pressure P1 and the boiler pressure P3")
+    log.step("State 1: saturated liquid at the condenser pressure P1 = {}", q(p1, P))
+    s1 = f.sat(p1, 0) | {"x": 0.0}
+    _log_state(1, s1, "x = 0")
+    log.step("1→2 pump to P2 = P3 = {}", q(p3, P))
+    s2 = _steam_pump(f, s1, p3, p["eta_p"], 1, 2)
+    log.step("2→3 boiler at constant P to state 3")
+    s3 = f.state_ph(p3, p["h3"])
+    _log_state(3, s3, "from P3, h3")
+    log.step("3→4 high-pressure turbine to the reheat pressure P4 = {}", q(p4, P))
+    s4, _ = _steam_turbine(f, s3, p4, p["eta_t"], 3, 4)
+    log.step("4→5 reheater at constant P5 = P4 to state 5")
+    s5 = f.state_ph(p4, p["h5"])
+    _log_state(5, s5, "from P5, h5")
+    log.step("5→6 low-pressure turbine to P6 = P1")
+    s6, x6s = _steam_turbine(f, s5, p1, p["eta_t"], 5, 6)
+    h = [None] + [st["h"] for st in (s1, s2, s3, s4, s5, s6)]
+    w_p, w_hp, w_lp = h[2] - h[1], h[3] - h[4], h[5] - h[6]
+    q_b, q_rh, q_out = h[3] - h[2], h[5] - h[4], h[6] - h[1]
+    w_t, q_in = w_hp + w_lp, q_b + q_rh
+    t_max = max(s3["T"], s5["T"])
+    if log.on():
+        log.step("Energy balance (steady flow: q − w = Δh)")
+        log.line("w_p = h2 − h1 = {}   w_HP = h3 − h4 = {}   w_LP = h5 − h6 = {}", q(w_p, E), q(w_hp, E), q(w_lp, E))
+        log.line("q_in = (h3 − h2) + (h5 − h4) = {} + {} = {}   q_out = h6 − h1 = {}", q(q_b, E), q(q_rh, E),
+                 q(q_in, E), q(q_out, E))
+        log.line("w_net = w_HP + w_LP − w_p = {}   (= q_in − q_out = {})", q(w_t - w_p, E), q(q_in - q_out, E))
+        log.line("η = w_net/q_in = {}   bwr = w_p/w_t = {}", num((w_t - w_p) / q_in), num(w_p / w_t))
+        log.line("η_Carnot = 1 − T1/T_max = 1 − {}/{} = {}", K(s1["T"]), K(t_max), num(1 - s1['T'] / t_max))
+    out = _flat([s1, s2, s3, s4, s5, s6]) | dict(
+        w_p=w_p, w_HP=w_hp, w_LP=w_lp, w_t=w_t, w_net=w_t - w_p, q_boiler=q_b, q_reheat=q_rh, q_in=q_in,
+        q_out=q_out, eta=(w_t - w_p) / q_in, bwr=w_p / w_t, x6s=x6s, eta_carnot=1 - s1["T"] / t_max,
+        eta_t=p["eta_t"], eta_p=p["eta_p"],
+    )
+    _flow_rate(out, p)
+    return out
+
+
+def rankine_regen(f, p):
+    _log_basis(f)
+    p1, p2, p5 = p["P1"], p["P2"], p["P5"]
+    if not p1 < p2 < p5:
+        raise ValueError("the heater pressure P2 must be between the condenser pressure P1 and the boiler pressure P5")
+    log.step("State 1: saturated liquid at the condenser pressure P1 = {}", q(p1, P))
+    s1 = f.sat(p1, 0) | {"x": 0.0}
+    _log_state(1, s1, "x = 0")
+    log.step("1→2 pump 1 to the open feedwater heater pressure P2 = {}", q(p2, P))
+    s2 = _steam_pump(f, s1, p2, p["eta_p"], 1, 2)
+    log.step("State 3: saturated liquid leaving the open feedwater heater at P2")
+    s3 = f.sat(p2, 0) | {"x": 0.0}
+    _log_state(3, s3, "x = 0")
+    log.step("3→4 pump 2 to the boiler pressure P4 = P5 = {}", q(p5, P))
+    s4 = _steam_pump(f, s3, p5, p["eta_p"], 3, 4)
+    log.step("4→5 boiler at constant P to state 5")
+    s5 = f.state_ph(p5, p["h5"])
+    _log_state(5, s5, "from P5, h5")
+    log.step("5→6 turbine to the extraction pressure P6 = P2")
+    s6, _ = _steam_turbine(f, s5, p2, p["eta_t"], 5, 6)
+    log.step("6→7 turbine to P7 = P1")
+    s7, x7s = _steam_turbine(f, s6, p1, p["eta_t"], 6, 7)
+    h = [None] + [st["h"] for st in (s1, s2, s3, s4, s5, s6, s7)]
+    y = (h[3] - h[2]) / (h[6] - h[2])
+    log.step("Open feedwater heater: y·h6 + (1 − y)·h2 = h3, per kg through the boiler")
+    log.line("y = (h3 − h2)/(h6 − h2) = ({} − {})/({} − {}) = {}", q(h[3], E), q(h[2], E), q(h[6], E), q(h[2], E),
+             num(y))
+    if not 0 < y < 1:
+        raise ValueError("the extracted steam cannot heat the feedwater to saturated liquid at P2")
+    w_p = (1 - y) * (h[2] - h[1]) + h[4] - h[3]
+    w_t = h[5] - h[6] + (1 - y) * (h[6] - h[7])
+    q_in, q_out = h[5] - h[4], (1 - y) * (h[7] - h[1])
+    if log.on():
+        log.step("Energy balance per kg through the boiler")
+        log.line("w_p = (1 − y)(h2 − h1) + (h4 − h3) = {}   w_t = (h5 − h6) + (1 − y)(h6 − h7) = {}", q(w_p, E),
+                 q(w_t, E))
+        log.line("q_in = h5 − h4 = {}   q_out = (1 − y)(h7 − h1) = {}", q(q_in, E), q(q_out, E))
+        log.line("w_net = w_t − w_p = {}   (= q_in − q_out = {})", q(w_t - w_p, E), q(q_in - q_out, E))
+        log.line("η = w_net/q_in = {}   bwr = w_p/w_t = {}", num((w_t - w_p) / q_in), num(w_p / w_t))
+        log.line("η_Carnot = 1 − T1/T5 = 1 − {}/{} = {}", K(s1["T"]), K(s5["T"]), num(1 - s1['T'] / s5['T']))
+    out = _flat([s1, s2, s3, s4, s5, s6, s7]) | dict(
+        y=y, w_p=w_p, w_t=w_t, w_net=w_t - w_p, q_in=q_in, q_out=q_out, eta=(w_t - w_p) / q_in, bwr=w_p / w_t,
+        x7s=x7s, eta_carnot=1 - s1["T"] / s5["T"], eta_t=p["eta_t"], eta_p=p["eta_p"],
+    )
+    _flow_rate(out, p)
+    if "mdot" in out:
+        out["mdot_bleed"] = y * out["mdot"]
+        log.line("Extracted steam ṁ6 = y·ṁ = {}", q(out["mdot_bleed"], MASS_FLOW))
+    return out
+
+
+def brayton_regen(g, p):
+    _log_basis(g)
+    log.step("State 1 (compressor inlet)")
+    s1 = _gas_state(g, p["T1"], p["P1"], 1)
+    log.step("1→2 compressor, rp = P2/P1 = {}", num(p['rp']))
+    s2, t2s = _work_flow(g, s1, p["rp"], p["eta_c"], False)
+    log.step("State 4 (turbine inlet) at P4 = P2, T4 = {}", q(p["T4"], T))
+    s4 = _gas_state(g, p["T4"], s2["P"], 4)
+    log.step("4→5 turbine, P5 = P4/rp")
+    s5, t5s = _work_flow(g, s4, p["rp"], p["eta_t"], True, "4", "5")
+    eps = p["eps"]
+    if s5["T"] <= s2["T"] and eps > 0:
+        raise ValueError("regeneration needs the turbine outlet T5 above the compressor outlet T2")
+    log.step("2→3 and 5→6 regenerator, effectiveness ε = (h3 − h2)/(h5 − h2) = {}", num(eps))
+    h3 = s2["h"] + eps * (s5["h"] - s2["h"])
+    log.line("h3 = h2 + ε(h5 − h2) = {} + {} × ({} − {}) = {}", q(s2["h"], E), num(eps), q(s5["h"], E),
+             q(s2["h"], E), q(h3, E))
+    s3 = _gas_state(g, g.T_h(h3), s2["P"], 3, "from P3 = P2, h3")
+    h6 = s5["h"] - (h3 - s2["h"])
+    log.line("Energy balance: h6 = h5 − (h3 − h2) = {}", q(h6, E))
+    s6 = _gas_state(g, g.T_h(h6), s1["P"], 6, "from P6 = P1, h6")
+    w_c, w_t = s2["h"] - s1["h"], s4["h"] - s5["h"]
+    q_in, q_out = s4["h"] - s3["h"], s6["h"] - s1["h"]
+    if log.on():
+        log.step("Energy balance (steady flow: q − w = Δh)")
+        log.line("w_c = h2 − h1 = {}   w_t = h4 − h5 = {}", q(w_c, E), q(w_t, E))
+        log.line("q_in = h4 − h3 = {}   q_out = h6 − h1 = {}", q(q_in, E), q(q_out, E))
+        log.line("w_net = w_t − w_c = {}   (= q_in − q_out = {})", q(w_t - w_c, E), q(q_in - q_out, E))
+        log.line("η = w_net/q_in = {}   bwr = w_c/w_t = {}", num((w_t - w_c) / q_in), num(w_c / w_t))
+        log.line("η_Carnot = 1 − T1/T4 = {}", num(1 - s1['T'] / s4['T']))
+    out = _flat([s1, s2, s3, s4, s5, s6]) | dict(
+        rp=p["rp"], eps=eps, w_c=w_c, w_t=w_t, w_net=w_t - w_c, q_in=q_in, q_out=q_out, eta=(w_t - w_c) / q_in,
+        bwr=w_c / w_t, T2s=t2s, T5s=t5s, eta_carnot=1 - s1["T"] / s4["T"], eta_c=p["eta_c"], eta_t=p["eta_t"],
+    )
+    _flow_rate(out, p)
+    return out
+
+
 # Single steps
 
 def _ds(s1, s2):
@@ -694,6 +853,13 @@ FLOW_OUT = [
     Var("Qdot_in", "Heat rate in Q̇_in", POWER), Var("Qdot_out", "Heat rate out Q̇_out", POWER),
 ]
 
+
+def _flow_out(carnot):
+    return [replace(v, label=f"Carnot efficiency ({carnot})") if v.key == "eta_carnot" else v for v in FLOW_OUT]
+
+
+_STEAM_ETA = [_eta("eta_t", "Turbine isentropic efficiency"), _eta("eta_p", "Pump isentropic efficiency")]
+
 MODELS = {
     "otto": Model("otto", "Otto cycle", "gas", 4, [
         _T(), _P(), Var("r", "Compression ratio r = v1/v2", D, 8.0, 1.01, 100.0), _T("T3", 1800.0),
@@ -717,6 +883,16 @@ MODELS = {
         Var("T2s", "T2s (isentropic)", T), Var("T4s", "T4s (isentropic)", T)], brayton, [
         ("1→2", "compressor", "s"), ("2→3", "combustor (heat in)", "P"), ("3→4", "turbine", "s"),
         ("4→1", "heat rejection", "P")]),
+    "brayton-regen": Model("brayton-regen", "Brayton cycle with regenerator", "gas", 6, [
+        _T(), Var("rp", "Pressure ratio rp = P2/P1", D, 10.0, 1.01, 200.0), _T("T4", 1300.0),
+        MDOT, _P(default=1e5), _eta("eta_c", "Compressor isentropic efficiency"),
+        _eta("eta_t", "Turbine isentropic efficiency"),
+        Var("eps", "Regenerator effectiveness ε", D, 0.8, 0.0, 1.0, 1.0),
+    ], [Var("w_c", "Compressor work w_c", E), Var("w_t", "Turbine work w_t", E)] + _flow_out("T1, T4") + [
+        Var("T2s", "T2s (isentropic)", T), Var("T5s", "T5s (isentropic)", T)], brayton_regen, [
+        ("1→2", "compressor", "s", "eta_c"), ("2→3", "regenerator (cold side)", "P"),
+        ("3→4", "combustor (heat in)", "P"), ("4→5", "turbine", "s", "eta_t"),
+        ("5→6", "regenerator (hot side)", "P"), ("6→1", "heat rejection", "P")]),
     "rankine": Model("rankine", "Rankine cycle", "fluid", 4, [
         Var("P1", "P1", P, 10e3, 100.0, 1e8), Var("P3", "P3", P, 5e6, 100.0, 1e8),
         Var("h3", "h3", E, 3.3e6, 1e5, 6e6), MDOT,
@@ -725,6 +901,28 @@ MODELS = {
         Var("x4s", "x4s (isentropic)", D)], rankine, [
         ("1→2", "pump", "s"), ("2→3", "boiler (heat in)", "P"), ("3→4", "turbine", "s"),
         ("4→1", "condenser (heat out)", "P")]),
+    "rankine-reheat": Model("rankine-reheat", "Rankine cycle with reheat", "fluid", 6, [
+        Var("P1", "P1", P, 10e3, 100.0, 1e8), Var("P3", "P3", P, 1e7, 100.0, 1e8),
+        Var("h3", "h3", E, 3.4e6, 1e5, 6e6), Var("P4", "P4", P, 2e6, 100.0, 1e8),
+        Var("h5", "h5", E, 3.5e6, 1e5, 6e6), MDOT, *_STEAM_ETA,
+    ], [Var("w_p", "Pump work w_p", E), Var("w_HP", "High-pressure turbine work w_HP", E),
+        Var("w_LP", "Low-pressure turbine work w_LP", E), Var("w_t", "Turbine work w_t", E),
+        Var("q_boiler", "Boiler heat q_boiler", E), Var("q_reheat", "Reheat q_reheat", E)]
+       + _flow_out("T1, T_max") + [Var("x6s", "x6s (isentropic)", D)], rankine_reheat, [
+        ("1→2", "pump", "s", "eta_p"), ("2→3", "boiler (heat in)", "P"),
+        ("3→4", "high-pressure turbine", "s", "eta_t"), ("4→5", "reheater (heat in)", "P"),
+        ("5→6", "low-pressure turbine", "s", "eta_t"), ("6→1", "condenser (heat out)", "P")]),
+    "rankine-regen": Model("rankine-regen", "Rankine cycle with an open feedwater heater", "fluid", 7, [
+        Var("P1", "P1", P, 10e3, 100.0, 1e8), Var("P2", "P2", P, 1e6, 100.0, 1e8),
+        Var("P5", "P5", P, 1e7, 100.0, 1e8), Var("h5", "h5", E, 3.4e6, 1e5, 6e6), MDOT, *_STEAM_ETA,
+    ], [Var("y", "Extracted fraction y = ṁ6/ṁ5", D), Var("w_p", "Pump work w_p", E),
+        Var("w_t", "Turbine work w_t", E)] + _flow_out("T1, T5") + [
+        Var("mdot_bleed", "Extracted steam ṁ6 = y·ṁ", MASS_FLOW), Var("x7s", "x7s (isentropic)", D)],
+        rankine_regen, [
+        ("1→2", "pump 1", "s", "eta_p", "1−y"), ("2→3", "open FWH (water)", "P", None, "1−y"),
+        ("3→4", "pump 2", "s", "eta_p", "1"), ("4→5", "boiler (heat in)", "P", None, "1"),
+        ("5→6", "turbine to extraction", "s", "eta_t", "1"), ("6→3", "open FWH (steam)", "P", None, "y"),
+        ("6→7", "turbine to condenser", "s", "eta_t", "1−y"), ("7→1", "condenser (heat out)", "P", None, "1−y")]),
     "refrigeration": Model("refrigeration", "Vapor-compression refrigeration cycle", "fluid", 4, [
         Var("P1", "P1", P, 1.5e5, 100.0, 1e8), Var("P2", "P2", P, 8e5, 100.0, 1e8), MDOT,
         _eta("eta_c", "Compressor isentropic efficiency"),
@@ -903,7 +1101,8 @@ def _roots(model, fluid, base, unknown, eqs, kinds):
 
 # Results
 
-HIDDEN_IF_IDEAL = {"T2s": ("eta_c", "eta"), "T4s": ("eta_e", "eta_t"), "x4s": ("eta_t",), "x2s": ("eta",)}
+HIDDEN_IF_IDEAL = {"T2s": ("eta_c", "eta"), "T4s": ("eta_e", "eta_t"), "x4s": ("eta_t",), "x2s": ("eta",),
+                   "T5s": ("eta_t",), "x6s": ("eta_t",), "x7s": ("eta_t",)}
 
 
 def run(model_id, sub, k=None, cp=None, steps=False, **given):
@@ -935,8 +1134,8 @@ def run(model_id, sub, k=None, cp=None, steps=False, **given):
         res.section(model.processes[0][1].capitalize(), [_row(v, out, given) for v in extra])
         res.diagram = step_diagram(model, fluid, out)
     else:
-        res.tables.append(("Processes", ["Process", "", f"q\n{_unit(E)}", f"w\n{_unit(E)}"],
-                           _process_rows(model, out)))
+        heads = ["Process", "", f"q\n{_unit(E)}", f"w\n{_unit(E)}"] + (["ṁ/ṁ_boiler"] if _fractions(model) else [])
+        res.tables.append(("Processes", heads, _process_rows(model, out)))
         res.section("Cycle", [_row(v, out, given) for v in extra])
         res.diagram = diagram(model, fluid, out)
         res.plot = lambda: _plot(plot_panels(model, fluid, out), res.title)
@@ -951,8 +1150,11 @@ def run(model_id, sub, k=None, cp=None, steps=False, **given):
         res.notes.append("Not given, assumed: " + ", ".join(
             f"{key} = {_fmt(val, _kind(model, key))}" for key, val in assumed.items()))
     res.notes.append(_basis(fluid))
-    if model.id == "rankine":
+    if model.id in ("rankine", "rankine-reheat"):
         res.notes.append("State 1 is saturated liquid at P1.")
+    if model.id == "rankine-regen":
+        res.notes.append("States 1 and 3 are saturated liquid at P1 and at the heater pressure P2. Process q and w are "
+                         "per kg through each step; cycle totals per kg through the boiler.")
     if model.id == "refrigeration":
         s1 = f"{num(out['dT_sh'])} K superheated vapor" if out["dT_sh"] else "saturated vapor"
         s3 = f"{num(out['dT_sc'])} K subcooled liquid" if out["dT_sc"] else "saturated liquid"
@@ -1097,16 +1299,25 @@ def _process_rows(model, out):
     rows = []
     eff = {"1→2": out.get("eta_c", out.get("eta_p")), "3→4": out.get("eta_e", out.get("eta_t"))}
     e_key = "u" if model.id in ("otto", "diesel") else "h"
-    for step, name, kind in model.processes:
+    for proc in model.processes:
+        step, name, kind = proc[:3]
         a, b = int(step[0]), int(step[-1])
         if kind == "s":
-            e = eff.get(step)
+            e = out.get(proc[3]) if len(proc) > 3 else eff.get(step)
             label = "isentropic" if e in (None, 1.0) else f"adiabatic, η = {e:.4g}"
         else:
             label = f"{kind} = const"
         q, w = _q_w(out, a, b, kind, e_key)
-        rows.append([(f"{step} {name}", False), (label, False), (_num(q, E), False), (_num(w, E), False)])
+        row = [(f"{step} {name}", False), (label, False), (_num(q, E), False), (_num(w, E), False)]
+        if _fractions(model):
+            frac = {"1": 1.0, "y": out["y"], "1−y": 1 - out["y"]}[proc[4]]
+            row.append((num(frac), False))
+        rows.append(row)
     return rows
+
+
+def _fractions(model):
+    return any(len(proc) > 4 for proc in model.processes)
 
 
 def _q_w(out, a, b, kind, e_key):
@@ -1166,6 +1377,25 @@ def equations(model, fluid, out):
         lines += ["1: saturated liquid at P1     s2s = s1     s4s = s3",
                   "w_p = h2 − h1 = (h2s − h1)/ηp ≈ v1(P2 − P1)/ηp     w_t = h3 − h4 = ηt(h3 − h4s)",
                   "q_in = h3 − h2     q_out = h4 − h1     η = w_net/q_in     x = (h − hf)/hfg"]
+    if m == "brayton-regen":
+        lines.append("Isentropic: T2/T1 = T4/T5s = rp^((k−1)/k)" if cold
+                     else "Isentropic: s°(T2s) = s°(T1) + R ln rp     s°(T5s) = s°(T4) − R ln rp")
+        if out["eta_c"] != 1 or out["eta_t"] != 1:
+            lines.append("Adiabatic: h2 = h1 + (h2s − h1)/ηc     h5 = h4 − ηt(h4 − h5s)")
+        lines += ["Regenerator: ε = (h3 − h2)/(h5 − h2)     h6 = h5 − (h3 − h2)",
+                  "w_c = h2 − h1     w_t = h4 − h5     q_in = h4 − h3     q_out = h6 − h1",
+                  "η = w_net/q_in     bwr = w_c/w_t     Ẇ = ṁ·w_net"]
+    if m in ("rankine-reheat", "rankine-regen"):
+        lines.append("Pump: h_out = h_in + (h_s − h_in)/ηp     Turbine (each stage): h_out = h_in − ηt(h_in − h_s)")
+    if m == "rankine-reheat":
+        lines += ["1: saturated liquid at P1     s2s = s1     s4s = s3     s6s = s5     P5 = P4",
+                  "w_t = (h3 − h4) + (h5 − h6)     w_p = h2 − h1",
+                  "q_in = (h3 − h2) + (h5 − h4)     q_out = h6 − h1     η = w_net/q_in"]
+    if m == "rankine-regen":
+        lines += ["1, 3: saturated liquid at P1, P2     s2s = s1     s4s = s3     s6s = s5     s7s = s6",
+                  "Open FWH: y·h6 + (1 − y)·h2 = h3   →   y = (h3 − h2)/(h6 − h2)",
+                  "w_t = (h5 − h6) + (1 − y)(h6 − h7)     w_p = (1 − y)(h2 − h1) + (h4 − h3)",
+                  "q_in = h5 − h4     q_out = (1 − y)(h7 − h1)     η = w_net/q_in     ṁ6 = y·ṁ"]
     if m == "refrigeration":
         lines += ["1: saturated vapor at P1 (or T_evap + ΔT_sh)     3: saturated liquid at P2 (or T_cond − ΔT_sc)",
                   "s2s = s1     w_c = h2 − h1 = (h2s − h1)/ηc     h4 = h3 (throttling)",
@@ -1200,7 +1430,7 @@ def _plot(panels, title):
 def diagram(model, fluid, out, pv=None, ph=False):
     pv = model.id in ("otto", "diesel") if pv is None else pv
     curves, n = [], model.states
-    for step, name, kind in model.processes:
+    for step, name, kind, *_ in model.processes:
         a, b = int(step[0]), int(step[-1])
         if ph:
             pts = [(out[f"h{a}"], out[f"P{a}"]), (out[f"h{b}"], out[f"P{b}"])]
@@ -1222,12 +1452,12 @@ def diagram(model, fluid, out, pv=None, ph=False):
         pts = [(out[f"s{i}"], out[f"T{i}"]) for i in range(1, n + 1)]
         axes = (("s", S), ("T", T))
     return dict(curves=curves, points=pts, axes=axes, dome=dome, ylog=pv or ph, arrows=True,
-                equipment=model.id if model.id in ("brayton", "rankine", "refrigeration") else None)
+                equipment=None if model.id in ("otto", "diesel") else model.id)
 
 
 def plot_panels(model, fluid, out):
     """P-v and T-s of a cycle; the enclosed area is the net work when every step is reversible."""
-    reversible = model.id != "refrigeration" and all(
+    reversible = model.id not in ("refrigeration", "rankine-regen", "brayton-regen") and all(
         out.get(k, 1.0) == 1.0 for k in ("eta_c", "eta_e", "eta_t", "eta_p"))
     if model.id == "refrigeration":
         panels = []
@@ -1340,6 +1570,32 @@ FORMS = {
         (None, "Cycle"), ("q_in", "heat added"), ("w_net", "net work"), ("eta", "thermal efficiency"),
         (None, "Real plant (optional)"), ("eta_t", "turbine isentropic efficiency"),
         ("eta_p", "pump isentropic efficiency"), ("mdot", "mass flow rate"), ("Wdot", "net power")],
+    "brayton-regen": [
+        (None, "States"), ("T1", "compressor inlet"), ("P1", "compressor inlet (default 1 bar)"),
+        ("T2", "compressor outlet"), ("P2", "compressor outlet (= P3 = P4)"), ("T3", "regenerator outlet (cold side)"),
+        ("T4", "turbine inlet"), ("T5", "turbine outlet"), ("T6", "regenerator outlet (hot side)"),
+        (None, "Cycle"), ("rp", "pressure ratio P2/P1"), ("eps", "regenerator effectiveness (default 1)"),
+        ("q_in", "heat added"), ("w_net", "net work"), ("eta", "thermal efficiency"),
+        ("bwr", "back work ratio w_c/w_t"),
+        (None, "Real plant (optional)"), ("eta_c", "compressor isentropic efficiency"),
+        ("eta_t", "turbine isentropic efficiency"), ("mdot", "mass flow rate"), ("Wdot", "net power")],
+    "rankine-reheat": [
+        (None, "States"), ("P1", "condenser pressure"), ("T1", "condenser temperature (saturation)"),
+        ("P3", "boiler pressure"), ("T3", "high-pressure turbine inlet temperature"),
+        ("x3", "high-pressure turbine inlet quality (1 = saturated vapor)"), ("P4", "reheat pressure"),
+        ("x4", "high-pressure turbine outlet quality"), ("T5", "low-pressure turbine inlet temperature"),
+        ("x6", "low-pressure turbine outlet quality"),
+        (None, "Cycle"), ("q_in", "heat added"), ("w_net", "net work"), ("eta", "thermal efficiency"),
+        (None, "Real plant (optional)"), ("eta_t", "turbine isentropic efficiency (both stages)"),
+        ("eta_p", "pump isentropic efficiency"), ("mdot", "mass flow rate"), ("Wdot", "net power")],
+    "rankine-regen": [
+        (None, "States"), ("P1", "condenser pressure"), ("T1", "condenser temperature (saturation)"),
+        ("P2", "open feedwater heater pressure"), ("P5", "boiler pressure"), ("T5", "turbine inlet temperature"),
+        ("x5", "turbine inlet quality (1 = saturated vapor)"), ("x7", "turbine outlet quality"),
+        (None, "Cycle"), ("y", "extracted fraction"), ("q_in", "heat added"), ("w_net", "net work"),
+        ("eta", "thermal efficiency"),
+        (None, "Real plant (optional)"), ("eta_t", "turbine isentropic efficiency (both stages)"),
+        ("eta_p", "pump isentropic efficiency"), ("mdot", "mass flow rate (boiler)"), ("Wdot", "net power")],
     "refrigeration": [
         (None, "States"), ("T_evap", "evaporator temperature (saturation)"), ("P1", "evaporator pressure"),
         ("T_cond", "condenser temperature (saturation)"), ("P2", "condenser pressure"),

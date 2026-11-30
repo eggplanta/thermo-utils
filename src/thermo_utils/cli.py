@@ -969,7 +969,7 @@ def _cycle_usage(c):
     model = cycles.MODELS[c.id]
     others = [v.key for v in model.primaries + model.outputs if not v.key[-1].isdigit() and v.key != "strokes"]
     gas = "[k=] " if model.fluid == "gas" else ""
-    return (f"\\[sub] {gas}any of: {cycles.STATE_KEYS[model.fluid]} (1-4), " + " ".join(others))
+    return (f"\\[sub] {gas}any of: {cycles.STATE_KEYS[model.fluid]} (1-{model.states}), " + " ".join(others))
 
 
 DEVICES = ("compressor", "pump", "turbine", "valve")

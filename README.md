@@ -96,6 +96,7 @@ thermo-utils config         # create, check and locate the settings file
 **Cycles**
 - Otto, Diesel, Brayton, Rankine and vapor-compression refrigeration (or heat pump), solved from any consistent data: known data in, the rest out, in either direction (e.g. r from η, T3 from q_in, rp from w_net, ṁ from the power)
 - Isentropic efficiencies of compressor, turbine, pump and piston strokes; engine power from displacement and rpm
+- Rankine with reheat or with an open feedwater heater (extracted fraction y), Brayton with a regenerator (effectiveness ε)
 - Single steps (compression, expansion, heating at constant v or P, compressor, turbine, pump, boiler, condenser) solved the same way
 - Air with Cp(T) on the air-table reference or the cold air-standard (constant k); Rankine with the reference EOS of water (or another fluid)
 - Refrigeration with any refrigerant that has a reference EOS (R134a by default, ammonia, propane...) or the blends R410A, R404A, R407C and R507A (temperature glide noted): superheat and subcooling, COP of refrigerator, heat pump and Carnot, capacity in kW or tons of refrigeration (`TR`), T-s and P-h diagrams

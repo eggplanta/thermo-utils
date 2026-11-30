@@ -50,6 +50,61 @@ REFRIGERATION = r"""
             q_L
 """
 
+BRAYTON_REGEN = r"""
+                  q_in
+             ┌──────────────┐
+       3 ┌───┤  combustor   ├───┐ 4
+         │   └──────────────┘   │
+ ┌───────┴─────────┐ 5 ┌────────┴───┐
+ │   regenerator   │◀──┤  turbine   ├──▶ w_net
+ └──┬───────────┬──┘   └────────────┘
+  2 │           │ 6
+ ┌──┴───────┐ ┌─┴──────┐
+ │compressor│ │ cooler ├──▶ q_out
+ └──┬───────┘ └─┬──────┘
+    │     1     │
+    └───────────┘
+"""
+
+RANKINE_REHEAT = r"""
+                 q_in
+       ┌──────────┬───────────┐
+  2 ┌──┤  boiler  │ reheater  │
+    │  └────┬─────┴──▲─────┬──┘
+    │     3 │      4 │     │ 5
+    │   ┌───┴──┐     │  ┌──┴───┐
+    │   │  HP  ├─────┘  │  LP  ├──▶ w_t
+    │   └──────┘        └──┬───┘
+ ┌──┴───┐                  │
+ │ pump │◀─ w_p            │
+ └──┬───┘                  │
+    │  ┌─────────────────┐ │
+  1 └──┤    condenser    ├─┘ 6
+       └─────────────────┘
+              q_out
+"""
+
+RANKINE_REGEN = r"""
+                q_in
+          ┌──────────────┐
+  4 ┌─────┤    boiler    ├─────┐ 5
+    │     └──────────────┘     │
+ ┌──┴─────┐               ┌────┴─────┐
+ │  pump  │◀─ w_p         │ turbine  ├──▶ w_t
+ └──┬─────┘               └─┬──────┬─┘
+  3 │  ┌──────────┐    6    │      │
+    └──┤ open FWH ├─────────┘      │ 7
+       └────┬─────┘                │
+            │ 2                    │
+       ┌────┴───┐                  │
+       │  pump  │◀─ w_p            │
+       └────┬───┘                  │
+            │  ┌────────────────┐  │
+          1 └──┤   condenser    ├──┘
+               └────────────────┘
+                     q_out
+"""
+
 SHAPES = r"""
 compressor
           w_in
@@ -102,7 +157,8 @@ def _shapes():
     return out
 
 
-EQUIPMENT = {"brayton": BRAYTON, "rankine": RANKINE, "refrigeration": REFRIGERATION, **_shapes()}
+EQUIPMENT = {"brayton": BRAYTON, "brayton-regen": BRAYTON_REGEN, "rankine": RANKINE, "rankine-reheat": RANKINE_REHEAT,
+             "rankine-regen": RANKINE_REGEN, "refrigeration": REFRIGERATION, **_shapes()}
 ALT = "rgb(90,170,255)"
 
 
