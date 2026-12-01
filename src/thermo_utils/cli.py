@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import time
 import warnings
 from contextlib import contextmanager
 from dataclasses import replace
@@ -8,14 +9,15 @@ from typing import List, Optional
 
 import typer
 from rich.console import Console
+from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.markup import escape
 from rich.text import Text
 
 from thermo_utils import (
-    __version__, activity, calcs, cycles, drawing, equations, hx, plots, properties, psychro, settings, steplog, substances,
-    sweep,
+    __version__, activity, calcs, cycles, drawing, equations, hx, optimize, plots, properties, psychro, settings, steplog,
+    substances, sweep,
 )
 from thermo_utils.result import harmonize
 from thermo_utils.units import num
@@ -38,6 +40,24 @@ LOGO = r"""
 / /_/ / / /  __/ /  / / / / / / /_/ /_____/ /_/ / /_/ / (__  )
 \__/_/ /_/\___/_/  /_/ /_/ /_/\____/      \__,_/\__/_/_/____/
 """
+
+DOTS = (" ..", ". .", ".. ", "...")
+
+
+class _Dots:
+    def __init__(self, text):
+        self.text = text
+
+    def __rich__(self):
+        return Text(self.text + DOTS[int(time.monotonic() / 0.3) % len(DOTS)], style="dim")
+
+
+@contextmanager
+def busy(text):
+    """Animated dots while working."""
+    with Live(_Dots(text), console=console, refresh_per_second=10, transient=True):
+        yield
+
 
 COLORS = [(255, 220, 80), (255, 150, 40), (230, 70, 30), (180, 40, 50)]
 ACCENT = "rgb(255,150,40)"
@@ -138,6 +158,8 @@ def show_result(res, calc=None):
     harmonize(res)
     if calc is not None and not display.hide_equations:
         show_equations(equations.for_calc(calc.id, res.model) + res.equations)
+    if res.summary:
+        console.print(f"[b {ACCENT}]{escape(res.summary)}[/]")
     if res.pair:
         show_pair(res.pair)
     if res.sections_first:
@@ -206,7 +228,7 @@ def save_plot(res, open_it=True, ask=False):
     if ask and len(res.plot_y) > 1:
         res.y = select("Plot y", [(k, "") for k in res.plot_y], res.y)
     name = res.plot_name if res.plot is not None and res.plot_name != "plot" else res.title
-    with console.status("Plotting..."):
+    with busy("Plotting"):
         png, data = plots.save(factory, name, _footer(res))
     console.print(f"[green]Plot saved:[/green] {png}\n[green]Plot data:[/green] {data}", soft_wrap=True)
     if open_it:
@@ -711,10 +733,35 @@ def run_interactive(calc):
     else:
         kwargs = _ask_fields(calc)
     console.print()
-    with console.status("Calculating..."):
-        res = compute(calc, kwargs)
+    name = sweep.find(kwargs)
+    goal = _ask_goal(calc, kwargs, name) if name else None
+    with busy("Calculating"):
+        res = goal.run(*goal.picked) if goal else compute(calc, kwargs)
     show_result(res, calc)
     return res
+
+
+SWEEP_ALL, MAXIMIZE, MINIMIZE = "Calculate for all", "Maximize", "Minimize"
+
+
+def _ask_goal(calc, kwargs, name):
+    """Sweep all values, or search the range for a max/min."""
+    options = ([] if kwargs[name].search else [SWEEP_ALL]) + [MAXIMIZE, MINIMIZE]
+    if sys.stdin.isatty():
+        pick = buttons(options)
+    else:
+        key = select("Run", [(o.lower(), "") for o in options])
+        pick = next(o for o in options if o.lower() == key)
+    console.print()
+    if pick == SWEEP_ALL:
+        return None
+    search = optimize.Search(calc, kwargs, name, _compute)
+    with busy("Finding the outputs"):
+        outputs = search.outputs()
+    sense = "max" if pick == MAXIMIZE else "min"
+    target = select(f"{pick}", [(k, "") for k in outputs], sweep.default_y(outputs))
+    search.picked = (target, sense)
+    return search
 
 
 def compute(calc, kwargs):
@@ -989,6 +1036,8 @@ def run(
     decimals: int = typer.Option(None, "--decimals", help="Minimum decimal places shown (2-8, default 4)"),
     details: bool = typer.Option(False, "--details", help="Print the step-by-step calculation log"),
     y: str = typer.Option(None, "--y", help="Sweep: output on the plot y axis (default eta or COP)"),
+    maximize: str = typer.Option(None, "--max", help="Find the value in a:b that maximizes this output"),
+    minimize: str = typer.Option(None, "--min", help="Find the value in a:b that minimizes this output"),
 ):
     """Run one calculation without the menu."""
     given = {}
@@ -997,7 +1046,7 @@ def run(
     try:
         calc = calcs.by_id(calc_id)
     except KeyError:
-        console.print(f"[red]Unknown calculation '{calc_id}'. See 'thermo-utils list'.[/red]")
+        console.print(f"[red]{_not_calc(calc_id)}[/red]")
         raise typer.Exit(1)
     settings.apply_calc(calc.id)
     _apply_units(t_unit, p_unit, e_unit, v_unit)
@@ -1034,7 +1083,18 @@ def run(
             kwargs[f.name] = calcs.parse_value(f, given.pop(key, ""))
         if given:
             raise ValueError(f"Unknown inputs: {', '.join(given)}")
-        res = compute(calc, kwargs)
+        if maximize and minimize:
+            raise ValueError("use --max or --min, not both")
+        if maximize or minimize:
+            if y is not None:
+                console.print("[yellow]--y is for sweeps; with --max/--min the plot shows the optimized output.[/yellow]\n")
+                y = None
+            search = optimize.Search(calc, kwargs, optimize.find(kwargs), _compute)
+            with busy("Calculating"):
+                res = search.run(maximize or minimize, "max" if maximize else "min")
+        else:
+            with busy("Calculating"):
+                res = compute(calc, kwargs)
         if y is not None:
             if not res.plot_y:
                 raise ValueError("--y needs a sweep (e.g. T1=100:50:300C)")
@@ -1064,15 +1124,20 @@ def config():
         console.print("[green]No problems found.[/green]")
 
 
+def _not_calc(word):
+    return escape(f"'{word}' is not a valid calculation. Use: thermo-utils <calc> ... (see 'thermo-utils list').")
+
+
 def main():
     settings.load([c.id for c in calcs.CALCS])
     for w in settings.WARNINGS:
         console.print(f"[yellow]Settings: {escape(w)}[/yellow]")
-    argv, i = sys.argv[1:], 0
-    while i < len(argv) and argv[i].startswith("-"):
-        i += 2 if argv[i].endswith("-unit") or argv[i] == "--decimals" else 1
-    if i < len(argv) and argv[i] not in ("list", "run", "config"):
-        sys.argv[1:] = ["run", argv[i]] + argv[:i] + argv[i + 1:]
+    argv = sys.argv[1:]
+    if argv and argv[0] not in ("list", "run", "config", "--help", "-h"):
+        if argv[0].startswith("-"):
+            console.print(f"[red]{_not_calc(argv[0])}[/red]")
+            raise SystemExit(1)
+        sys.argv[1:] = ["run"] + argv
     app()
 
 

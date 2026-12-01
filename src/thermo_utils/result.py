@@ -21,6 +21,7 @@ class Result:
     sections_first: bool = False
     plot_y: list = field(default_factory=list)
     y: str | None = None
+    summary: str | None = None
 
     def section(self, heading, rows=None):
         self.sections.append((heading, list(rows or [])))
@@ -51,6 +52,8 @@ def harmonize(res):
             for r in rows:
                 yield from (x for x in r if isinstance(x, str))
         yield from res.notes
+        if res.summary:
+            yield res.summary
 
     kilo = choose_prefix(strings())
     if kilo is None:
@@ -76,6 +79,7 @@ def harmonize(res):
         res.pair = ([tuple(map(fix, r)) for r in res.pair[0]], res.pair[1],
                     [tuple(map(fix, r)) for r in res.pair[2]])
     res.notes = [fix(n) for n in res.notes]
+    res.summary = fix(res.summary)
     set_prefix(kilo)
 
 

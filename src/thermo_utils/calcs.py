@@ -54,6 +54,7 @@ class Sweep:
     labels: list
     unit: str = ""
     kind: str | None = None
+    search: bool = False
 
 
 MAX_SWEEP = 20
@@ -114,15 +115,16 @@ def _sweep(f, text):
     """'a:step:b' or 'a;b;c', unit at the end."""
     sep = ":" if ":" in text else ";"
     parts = [p.strip() for p in text.replace(",", ".").split(sep)]
-    if sep == ":" and len(parts) == 2:
-        raise ValueError(f"{f.label}: 'a:b' is a search range; use start:step:stop to sweep")
-    if sep == ":" and len(parts) != 3:
-        raise ValueError(f"{f.label}: use start:step:stop (e.g. 100:50:300C) or a list (0;10;25C)")
+    if sep == ":" and len(parts) not in (2, 3):
+        raise ValueError(f"{f.label}: use start:step:stop (e.g. 100:50:300C), a range a:b or a list (0;10;25C)")
     matches = [_NUMBER.match(p) for p in parts]
     if not all(matches) or any(m.group(2) for m in matches[:-1]):
         raise ValueError(f"{f.label}: could not read '{text}'; the unit goes only at the end")
     nums, unit = [float(m.group(1)) for m in matches], matches[-1].group(2)
-    if sep == ":":
+    search = sep == ":" and len(nums) == 2
+    if search and nums[0] >= nums[1]:
+        raise ValueError(f"{f.label}: a search range a:b needs a < b")
+    if sep == ":" and not search:
         a, step, b = nums
         if step == 0 or (b - a) * step < 0:
             raise ValueError(f"{f.label}: the step must go from {a:g} toward {b:g}")
@@ -142,7 +144,7 @@ def _sweep(f, text):
     else:
         values = [_number(f"{x!r}{unit}") for x in nums]
         shown = unit
-    return Sweep(values, [f"{x:.10g}" for x in nums], shown, f.qkind if f.type == QUANTITY else None)
+    return Sweep(values, [f"{x:.10g}" for x in nums], shown, f.qkind if f.type == QUANTITY else None, search)
 
 
 def _split(text):

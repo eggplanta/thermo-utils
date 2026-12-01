@@ -23,6 +23,8 @@ def find(kwargs):
 
 def run(calc, kwargs, name, compute):
     sw, key = kwargs[name], name.rstrip("_")
+    if sw.search:
+        raise ValueError(f"{key}: a:b is a search range; add --max <output> or --min <output>")
     points, errors, results = [], [], []
     for value, text in zip(sw.values, sw.labels):
         set_prefix(None)
