@@ -74,6 +74,9 @@ def save(fig_factory, name, footer=""):
 def _figure_csv(fig, path):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
+        if hasattr(fig, "data_rows"):
+            w.writerows(fig.data_rows)
+            return
         w.writerow(["plot", "series", "x quantity", "x", "y quantity", "y"])
         for ax in fig.axes:
             sup = fig._suptitle.get_text() if fig._suptitle else ""
@@ -138,6 +141,11 @@ def export_csv(res, name):
     path = _path(name, ".csv")
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
+        if res.export:
+            headers, rows = res.export
+            w.writerow(headers)
+            w.writerows(rows)
+            return path.resolve()
         w.writerow(["section", "item", "quantity", "value", "unit"])
         for heading, headers, rows in res.tables:
             for cells in rows:

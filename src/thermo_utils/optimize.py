@@ -13,10 +13,12 @@ SENSES = {"max": "Maximum", "min": "Minimum"}
 
 def find(kwargs):
     """Name of the input given as a range or list."""
-    name = sweep.find(kwargs)
-    if name is None:
+    names = sweep.find(kwargs)
+    if not names:
         raise ValueError("--max/--min need a range a:b in one input (e.g. P2=1:20MPa)")
-    return name
+    if len(names) > 1:
+        raise ValueError("--max/--min search one input; give a range or list in only one")
+    return names[0]
 
 
 @contextmanager

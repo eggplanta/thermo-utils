@@ -1,4 +1,4 @@
-"""Run one calculation over a list of values of one input."""
+"""Run one calculation over the values of one or two inputs."""
 
 import math
 import re
@@ -6,9 +6,10 @@ import re
 from thermo_utils.calcs import Sweep
 from thermo_utils.plots import _expand, _split
 from thermo_utils.result import Result
-from thermo_utils.units import set_prefix, to_si
+from thermo_utils.units import apply_prefix, choose_prefix, set_prefix, to_si
 
 MISSING = "—"
+MAX_2D = 20
 _GREEK = {"η": "eta", "ε": "eps", "φ": "phi", "γ": "gamma", "ω": "omega", "Δ": "d", "ξ": "xi"}
 _PREFERRED_Y = ("eta", "cop")
 _AT = re.compile(r" at ([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?) ?([^\s,)]+)")
@@ -16,12 +17,15 @@ _AT = re.compile(r" at ([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?) ?([^\s,)]+)")
 
 def find(kwargs):
     names = [k for k, v in kwargs.items() if isinstance(v, Sweep)]
-    if len(names) > 1:
-        raise ValueError(f"Sweep one input at a time (got {', '.join(n.rstrip('_') for n in names)})")
-    return names[0] if names else None
+    if len(names) > 2:
+        raise ValueError(f"Sweep at most two inputs at a time (got {', '.join(n.rstrip('_') for n in names)})")
+    return names
 
 
-def run(calc, kwargs, name, compute):
+def run(calc, kwargs, names, compute):
+    if len(names) == 2:
+        return _run2(calc, kwargs, names, compute)
+    name = names[0]
     sw, key = kwargs[name], name.rstrip("_")
     if sw.search:
         raise ValueError(f"{key}: a:b is a search range; add --max <output> or --min <output>")
@@ -38,8 +42,8 @@ def run(calc, kwargs, name, compute):
     ok = [p for p in points if p is not None]
     if not ok:
         raise ValueError(f"Every point failed. {errors[0]}")
-    const, vary = _split_keys(points, ok, key)
-    vary = [k for k in vary if not _copies_x(points, sw, k)]
+    const, vary = _split_keys(points, ok, [key])
+    vary = [k for k in vary if not _copies_x(points, sw.labels, sw.unit, k)]
     res = Result(f"{calc.title} — sweep of {key}", sections_first=True, plot_name=f"{calc.id}_sweep_{key}",
                  model=results[0].model, equations=results[0].equations)
     rows = res.section("Constant")
@@ -81,23 +85,95 @@ def _relabel(flat, value, kind, key):
     return out
 
 
-def _copies_x(points, sw, k):
-    """Same values and unit as the swept column."""
-    cells = [(p[k], x) for p, x in zip(points, sw.labels) if p and k in p]
+def _run2(calc, kwargs, names, compute):
+    sws, keys = [kwargs[n] for n in names], [n.rstrip("_") for n in names]
+    for sw, key in zip(sws, keys):
+        if sw.search:
+            raise ValueError(f"{key}: a:b is a search range; to sweep two inputs use start:step:stop or lists")
+        if len(sw.values) > MAX_2D:
+            raise ValueError(f"{key}: {len(sw.values)} points; with two swept inputs the limit is {MAX_2D} each")
+    (s1, s2), (k1, k2) = sws, keys
+    points, errors, results, xs1, xs2 = [], [], [], [], []
+    for v1, t1 in zip(s1.values, s1.labels):
+        for v2, t2 in zip(s2.values, s2.labels):
+            set_prefix(None)
+            xs1.append(t1)
+            xs2.append(t2)
+            try:
+                results.append(compute(calc, {**kwargs, names[0]: v1, names[1]: v2}))
+                flat = _relabel(flatten(results[-1]), v1, s1.kind, k1)
+                points.append(_relabel(flat, v2, s2.kind, k2))
+            except Exception as exc:
+                points.append(None)
+                errors.append(f"{k1} = {t1} {s1.unit}".rstrip() + f", {k2} = {t2} {s2.unit}".rstrip() + f": {exc}")
+    set_prefix(None)
+    ok = [p for p in points if p is not None]
+    if not ok:
+        raise ValueError(f"Every point failed. {errors[0]}")
+    const, vary = _split_keys(points, ok, keys)
+    vary = [k for k in vary if not _copies_x(points, xs1, s1.unit, k) and not _copies_x(points, xs2, s2.unit, k)]
+    res = Result(f"{calc.title} — sweep of {k1} and {k2}", sections_first=True,
+                 plot_name=f"{calc.id}_sweep_{k1}_{k2}", model=results[0].model, equations=results[0].equations)
+    rows = res.section("Constant")
+    for k in const:
+        text, unit, given = ok[0][k]
+        rows.append((k, f"{text} {unit}".strip(), given))
+    res.data["grid"] = {"keys": keys, "units": (s1.unit, s2.unit), "labels": (s1.labels, s2.labels),
+                        "points": points, "ok": ok}
+    res.data["prefix_texts"] = [f"{v} {u}" for p in ok for v, u, _ in p.values()]
+    heads = [_csv_head(k1, s1.unit), _csv_head(k2, s2.unit)] + [_csv_head(k, _unit(ok, k)) for k in vary]
+    res.export = (heads, [[a, b] + [p[k][0] if p and k in p else "" for k in vary]
+                          for a, b, p in zip(xs1, xs2, points)])
+    res.plot_y = [k for k in vary if any(_is_number(p[k][0]) for p in ok if k in p)]
+    if res.plot_y:
+        set_y(res, default_y(res.plot_y))
+        res.plot = lambda: figure(res)
+    res.notes = list(dict.fromkeys(n for r in results for n in r.notes)) + [f"Failed: {e}" for e in errors]
+    if not vary:
+        res.notes.append(f"No result changes with {k1} and {k2} in these ranges.")
+    return res
+
+
+def set_y(res, y):
+    """Pick the output; with two swept inputs, rebuild its table."""
+    res.y = y
+    g = res.data.get("grid")
+    if not g:
+        return
+    (k1, k2), (u1, u2), (l1, l2) = g["keys"], g["units"], g["labels"]
+    unit = _unit(g["ok"], y)
+    lead = f"{k1} \\ {k2}" + (f"\n{u1 or '–'} \\ {u2 or '–'}" if u1 or u2 else "")
+    headers = [lead] + [f"{t}\n{unit}" if unit else t for t in l2]
+    table, n = [], len(l2)
+    for i, t1 in enumerate(l1):
+        cells = [(t1, True)]
+        for p in g["points"][i * n:(i + 1) * n]:
+            cells.append((p[y][0], p[y][2]) if p and y in p else (MISSING, False))
+        table.append(cells)
+    res.tables = [(y, headers, table)]
+
+
+def _csv_head(q, unit):
+    return f"{q} ({unit})" if unit else q
+
+
+def _copies_x(points, labels, unit, k):
+    """Same values and unit as a swept column."""
+    cells = [(p[k], x) for p, x in zip(points, labels) if p and k in p]
     if len(cells) < sum(p is not None for p in points):
         return False
     try:
-        return all(u == sw.unit and math.isclose(float(v), float(x), rel_tol=1e-9, abs_tol=1e-12)
+        return all(u == unit and math.isclose(float(v), float(x), rel_tol=1e-9, abs_tol=1e-12)
                    for (v, u, _), x in cells)
     except ValueError:
         return False
 
 
-def _split_keys(points, ok, key):
+def _split_keys(points, ok, swept):
     keys = list(dict.fromkeys(k for p in ok for k in p))
     const, vary = [], []
     for k in keys:
-        if k == key:
+        if k in swept:
             continue
         seen = [p.get(k) if p else None for p in points]
         values = [v for v, p in zip(seen, points) if p is not None]
@@ -225,6 +301,8 @@ def match_y(res, text):
 
 def figure(res):
     import matplotlib.pyplot as plt
+    if res.data.get("grid"):
+        return _figure2(res)
     _, headers, rows = res.tables[0]
     j = next(i for i, h in enumerate(headers) if h.partition("\n")[0] == res.y)
     xs, ys = [], []
@@ -244,3 +322,32 @@ def figure(res):
 def _axis(header):
     q, _, unit = header.partition("\n")
     return f"{q} ({unit})" if unit else q
+
+
+def _figure2(res):
+    """Filled contour of y over the two swept inputs."""
+    import matplotlib.pyplot as plt
+    import numpy as np
+    g = res.data["grid"]
+    (k1, k2), (u1, u2), (l1, l2) = g["keys"], g["units"], g["labels"]
+    texts = [f"{p[res.y][0]} {p[res.y][1]}".strip() if p and res.y in p else "" for p in g["points"]]
+    kilo = choose_prefix(texts)
+    if kilo is not None:
+        texts = [apply_prefix(t, kilo) for t in texts]
+    unit = next((t.partition(" ")[2] for t in texts if t), "")
+    zs = [float(t.partition(" ")[0]) if t and _is_number(t.partition(" ")[0]) else np.nan for t in texts]
+    x1, x2 = np.array(l1, dtype=float), np.array(l2, dtype=float)
+    X, Y = np.meshgrid(x1, x2, indexing="ij")
+    Z = np.ma.masked_invalid(np.array(zs).reshape(len(x1), len(x2)))
+    fig, ax = plt.subplots()
+    cs = ax.contourf(X, Y, Z, levels=14, cmap="viridis")
+    ax.plot(X.ravel(), Y.ravel(), ls="none", marker="o", ms=3, color="white", mec="k", mew=0.4, alpha=0.8)
+    xl, yl, zl = _axis(f"{k1}\n{u1}"), _axis(f"{k2}\n{u2}"), _axis(f"{res.y}\n{unit}")
+    fig.colorbar(cs, ax=ax).set_label(zl)
+    ax.set_xlabel(xl)
+    ax.set_ylabel(yl)
+    ax.set_title(res.title)
+    fig.tight_layout()
+    fig.data_rows = [[xl, yl, zl]] + [[a, b, "" if np.isnan(z) else f"{z:.8g}"]
+                                      for (a, b), z in zip(((a, b) for a in l1 for b in l2), zs)]
+    return fig

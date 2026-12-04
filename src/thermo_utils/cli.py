@@ -733,10 +733,13 @@ def run_interactive(calc):
     else:
         kwargs = _ask_fields(calc)
     console.print()
-    name = sweep.find(kwargs)
-    goal = _ask_goal(calc, kwargs, name) if name else None
+    names = sweep.find(kwargs)
+    goal = _ask_goal(calc, kwargs, names[0]) if len(names) == 1 else None
     with busy("Calculating"):
         res = goal.run(*goal.picked) if goal else compute(calc, kwargs)
+    if res.data.get("grid") and len(res.plot_y) > 1:
+        sweep.set_y(res, select("Show", [(k, "") for k in res.plot_y], res.y))
+        console.print()
     show_result(res, calc)
     return res
 
@@ -765,10 +768,10 @@ def _ask_goal(calc, kwargs, name):
 
 
 def compute(calc, kwargs):
-    """Run a calculation (or a sweep of one input)."""
-    name = sweep.find(kwargs)
-    if name:
-        return sweep.run(calc, kwargs, name, _compute)
+    """Run a calculation (or a sweep of one or two inputs)."""
+    names = sweep.find(kwargs)
+    if names:
+        return sweep.run(calc, kwargs, names, _compute)
     return _compute(calc, kwargs)
 
 
@@ -1035,7 +1038,7 @@ def run(
     v_unit: str = typer.Option(None, "--V-unit", help="Display unit for molar volume"),
     decimals: int = typer.Option(None, "--decimals", help="Minimum decimal places shown (2-8, default 4)"),
     details: bool = typer.Option(False, "--details", help="Print the step-by-step calculation log"),
-    y: str = typer.Option(None, "--y", help="Sweep: output on the plot y axis (default eta or COP)"),
+    y: str = typer.Option(None, "--y", help="Sweep: output on the plot y axis or in the 2-input table (default eta or COP)"),
     maximize: str = typer.Option(None, "--max", help="Find the value in a:b that maximizes this output"),
     minimize: str = typer.Option(None, "--min", help="Find the value in a:b that minimizes this output"),
 ):
@@ -1098,7 +1101,7 @@ def run(
         if y is not None:
             if not res.plot_y:
                 raise ValueError("--y needs a sweep (e.g. T1=100:50:300C)")
-            res.y = sweep.match_y(res, y)
+            sweep.set_y(res, sweep.match_y(res, y))
     except Exception as exc:
         console.print(f"[red]Error: {exc}[/red]")
         raise typer.Exit(1)

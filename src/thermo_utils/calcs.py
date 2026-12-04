@@ -57,7 +57,7 @@ class Sweep:
     search: bool = False
 
 
-MAX_SWEEP = 20
+MAX_SWEEP = 100
 
 
 def parse_value(f, text):

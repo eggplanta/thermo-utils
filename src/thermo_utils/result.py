@@ -22,6 +22,7 @@ class Result:
     plot_y: list = field(default_factory=list)
     y: str | None = None
     summary: str | None = None
+    export: tuple | None = None
 
     def section(self, heading, rows=None):
         self.sections.append((heading, list(rows or [])))
@@ -52,6 +53,7 @@ def harmonize(res):
             for r in rows:
                 yield from (x for x in r if isinstance(x, str))
         yield from res.notes
+        yield from res.data.get("prefix_texts", ())
         if res.summary:
             yield res.summary
 
