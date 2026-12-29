@@ -423,7 +423,8 @@ def _solve_T(sub, P, target, prop, model):
 
 
 def _solve_T_quiet(sub, P, target, prop, model):
-    has_liquid = model == "coolprop" or model in _CUBICS
+    no_liquid = model == "coolprop" and P < CP.PropsSI("ptriple", sub.coolprop)
+    has_liquid = not no_liquid and (model == "coolprop" or model in _CUBICS)
     T_sat = T_dew = None
     if has_liquid and P < sub.Pc:
         T_sat, _, L, V = saturation(sub, P=P, model=model)
@@ -437,6 +438,11 @@ def _solve_T_quiet(sub, P, target, prop, model):
         a, b = _t_low(sub, model), T_sat * 0.999999
     else:
         a = T_dew * 1.000001 if T_dew is not None else _t_low(sub, model)
+        if no_liquid and f(a) > 0:
+            solid = " (dry ice)" if sub.cas == "124-38-9" else ""
+            raise ValueError(f"{sub.name} would be colder than {q(a, T_)} here. At {q(P, P_)}, below its triple-point "
+                             f"pressure of {q(CP.PropsSI('ptriple', sub.coolprop), P_)}, there is no liquid and it can "
+                             f"freeze{solid}. The model does not cover solids.")
         b = _t_high(sub, model, a, f)
     return state(sub, brentq(f, a, b, xtol=1e-9), P, model)
 
