@@ -1,24 +1,191 @@
 """Find the input value in a range that maximizes or minimizes one output."""
 
 import math
+import re
 from contextlib import contextmanager
+from dataclasses import dataclass
 
-from thermo_utils import sweep
-from thermo_utils.calcs import Sweep, _number
-from thermo_utils.units import _UNKILO, display, from_si, num, set_prefix
+from thermo_utils import cycles, sweep
+from thermo_utils.calcs import CYCLES, NUMBER, QUANTITY, Sweep, _number
+from thermo_utils.units import (
+    _NUMBER, _UNKILO, DEFAULT_INPUT_UNITS, display, from_si, num, parse_quantity, set_prefix, to_si,
+)
 
 GRID = 11
+FINE_GRID = 17
 SENSES = {"max": "Maximum", "min": "Minimum"}
 
 
-def find(kwargs):
-    """Name of the input given as a range or list."""
+# Limits: key=l=value (at most), key=g=value (at least)
+
+LIMIT = re.compile(r"\s*([^=\s]+)\s*=([lg])=\s*(.+?)\s*", re.IGNORECASE)
+SIGNS = {"l": "≤", "g": "≥"}
+ACTIVE_TOL = 1e-5
+SLACK = 1e-7
+ALIASES = {"device": {"t2": "t(actual", "p2": "p(actual"}, "saturation": {"t": "tsat", "p": "psat"}}
+
+
+@dataclass
+class Limit:
+    key: str
+    op: str
+    text: str
+    kind: str | None = None
+    value: float | None = None
+    field: str | None = None
+
+    def __str__(self):
+        return f"{self.key} {SIGNS[self.op]} {self.text}"
+
+
+def parse_limit(calc, item):
+    """'x6=g=0.88' -> Limit; None when the item is not a limit."""
+    m = LIMIT.fullmatch(item)
+    if not m:
+        return None
+    lim = Limit(m.group(1), m.group(2).lower(), m.group(3))
+    f = next((f for f in calc.fields if f.name.rstrip("_").lower() == lim.key.lower()), None)
+    if f and f.type in (QUANTITY, NUMBER):
+        lim.key, lim.field, lim.kind = f.name.rstrip("_"), f.name, f.qkind
+        lim.value = parse_quantity(lim.text, f.qkind) if f.type == QUANTITY else _number(lim.text)
+        unit = _NUMBER.match(lim.text.replace(",", ".")).group(2) if f.type == QUANTITY else ""
+        if unit:
+            display.adopt(f.qkind, unit, name=f.name)
+    return lim
+
+
+def _same_scale(lim, text, unit):
+    """(result, limit) in the same unit, for outputs that are not inputs."""
+    value = float(text)
+    if lim.kind:
+        return to_si(value, unit, lim.kind), lim.value
+    if lim.value is not None:
+        return (value / 100 if unit == "%" else value), lim.value
+    m = _NUMBER.match(lim.text.replace(",", "."))
+    if not m:
+        raise ValueError(f"{lim.key}: could not read '{lim.text}'")
+    typed = m.group(2)
+    if unit == "%":
+        return value / 100, _number(lim.text)
+    if typed == "%":
+        return value, _number(lim.text)
+    kinds = [k for k in DEFAULT_INPUT_UNITS if unit and _reads(unit, k)]
+    if not typed:
+        if kinds:
+            raise ValueError(f"{lim.key}: give the limit with a unit (e.g. {lim.key}={lim.op}={lim.text}{unit})")
+        return value, float(m.group(1))
+    for k in kinds:
+        if _reads(typed, k):
+            return to_si(value, unit, k), to_si(float(m.group(1)), typed, k)
+    raise ValueError(f"{lim.key}: the unit '{typed}' does not match the result, in {unit or 'no unit'}")
+
+
+def _reads(unit, kind):
+    try:
+        to_si(1.0, unit, kind)
+        return True
+    except (ValueError, KeyError):
+        return False
+
+
+def names_like(calc, kwargs, text, names):
+    """Results called like the text: same name first, then the ones starting with it."""
+    want = sweep.normalize(text)
+    want = ALIASES.get(calc.id, {}).get(want, want)
+    if kwargs.get("kind") == "valve":
+        want = want.replace("(actual", "(outlet")
+    return [n for n in names if sweep.normalize(n) == want] or \
+           [n for n in names if _plain(n) == _plain(want)] or \
+           [n for n in names if sweep.normalize(n).startswith(want)]
+
+
+def limit_excess(calc, kwargs, data, flat, lim):
+    """How far a result is past the limit, relative; negative inside, None if unknown."""
+    if lim.field and isinstance(data.get(lim.key), (int, float)):
+        value, bound = data[lim.key], lim.value
+    elif lim.field and isinstance(kwargs.get(lim.field), (int, float)):
+        value, bound = kwargs[lim.field], lim.value
+    else:
+        hits = names_like(calc, kwargs, lim.key, flat)
+        if len(hits) > 1:
+            raise ValueError(f"'{lim.key}' fits more than one result: {', '.join(hits)}")
+        if not hits or _float(flat[hits[0]]) is None:
+            return None
+        value, bound = _same_scale(lim, *flat[hits[0]][:2])
+    if not math.isfinite(value):
+        return None
+    return (value - bound if lim.op == "l" else bound - value) / (abs(bound) or 1.0)
+
+
+def check_power(calc, data):
+    if calc.group == CYCLES and "eta_carnot" in data and min(data["w_net"], data["q_in"]) <= 0:
+        raise ValueError("the cycle gives no net work")
+
+
+# Range of the search
+
+AUTO = {"rankine-reheat": ("P4", "P1", "P3"), "rankine-regen": ("P2", "P1", "P5"),
+        "brayton": ("rp", 1.01, 200.0), "brayton-regen": ("rp", 1.01, 200.0)}
+
+
+def prepare(calc, kwargs, limits, compute):
+    """Search over the range given, the limits of one input or the natural range of the cycle."""
     names = sweep.find(kwargs)
-    if not names:
-        raise ValueError("--max/--min need a range a:b in one input (e.g. P2=1:20MPa)")
     if len(names) > 1:
         raise ValueError("--max/--min search one input; give a range or list in only one")
-    return names[0]
+    if names:
+        return Search(calc, kwargs, names[0], compute, limits)
+    auto = _auto(calc, kwargs, compute)
+    if auto:
+        name, lo, hi = auto
+        return Search(calc, {**kwargs, name: _range(calc, name, lo, hi)}, name, compute, limits, auto=True)
+    both = [n for n in dict.fromkeys(lim.field for lim in limits if lim.field)
+            if kwargs.get(n) is None and {lim.op for lim in limits if lim.field == n} == {"l", "g"}]
+    if len(both) == 1:
+        name = both[0]
+        lo = max(lim.value for lim in limits if lim.field == name and lim.op == "g")
+        hi = min(lim.value for lim in limits if lim.field == name and lim.op == "l")
+        if lo >= hi:
+            raise ValueError(f"{name.rstrip('_')}: the lower limit must be below the upper limit")
+        return Search(calc, {**kwargs, name: _range(calc, name, lo, hi)}, name, compute, limits)
+    if both:
+        raise ValueError(f"{', '.join(n.rstrip('_') for n in both)} have two limits each; "
+                         "write the one to search as a range a:b")
+    raise ValueError("--max/--min need one input to search: a range (P3=1:15MPa) or both limits "
+                     "(P3=g=1MPa P3=l=15MPa)")
+
+
+def _range(calc, name, lo, hi):
+    kind = next(f.qkind for f in calc.fields if f.name == name)
+    return Sweep([lo, hi], [], display.unit_for(kind) if kind else "", kind, True)
+
+
+def _auto(calc, kwargs, compute):
+    if calc.group != CYCLES or calc.id not in AUTO:
+        return None
+    name, lo, hi = AUTO[calc.id]
+    given = {k: v for k, v in kwargs.items() if v is not None and k not in ("sub", "k", "cp")}
+    if name in given or cycles.values_missing(cycles.MODELS[calc.id], given) != 1:
+        return None
+    if isinstance(lo, str):
+        ends = [kwargs.get(lo), kwargs.get(hi)]
+        if None in ends:
+            ends = _probe(calc, kwargs, name, lo, hi, compute)
+        if not ends or ends[0] >= ends[1]:
+            return None
+        lo, hi = ends[0] * 1.001, ends[1] * 0.999
+    return name, lo, hi
+
+
+def _probe(calc, kwargs, name, lo, hi, compute):
+    """End pressures of the cycle when they come from other data (e.g. T1)."""
+    for x in _grid(1e3, 5e7, 12, True):
+        try:
+            data = compute(calc, {**kwargs, name: x}).data
+            return data[lo], data[hi]
+        except Exception:
+            continue
+    return None
 
 
 @contextmanager
@@ -34,31 +201,104 @@ def _fine():
 
 
 class Search:
-    def __init__(self, calc, kwargs, name, compute):
+    def __init__(self, calc, kwargs, name, compute, limits=(), auto=False):
         self.calc, self.kwargs, self.name, self.compute = calc, kwargs, name, compute
+        self.limits, self.auto = list(limits), auto
         self.sw: Sweep = kwargs[name]
         self.key = name.rstrip("_")
         self.lo, self.hi = min(self.sw.values), max(self.sw.values)
-        self.cache = {}
+        for lim in self.limits:
+            if lim.field == name:
+                self.lo, self.hi = (self.lo, min(self.hi, lim.value)) if lim.op == "l" else \
+                                   (max(self.lo, lim.value), self.hi)
+        if self.lo > self.hi:
+            raise ValueError(f"{self.key}: the limits leave no value to search")
+        self.n = FINE_GRID if auto or self.limits else GRID
+        self.cache, self.data = {}, {}
 
     def flat(self, x):
         if x not in self.cache:
             set_prefix(None)
             try:
-                self.cache[x] = sweep.flatten(self.compute(self.calc, {**self.kwargs, self.name: x}))
+                res = self.compute(self.calc, {**self.kwargs, self.name: x})
+                check_power(self.calc, res.data)
+                self.data[x] = res.data
+                self.cache[x] = sweep.flatten(res)
             except Exception as exc:
                 self.cache[x] = exc
         return self.cache[x]
 
     def value(self, x, key):
         flat = self.flat(x)
-        if isinstance(flat, Exception) or key not in flat:
+        if isinstance(flat, Exception):
             return None
-        return _float(flat[key])
+        if key == self.key:
+            return x
+        return _float(flat[key]) if key in flat else None
 
     def grid(self):
         with _fine():
-            return [(x, self.flat(x)) for x in _linspace(self.lo, self.hi, GRID)]
+            return [(x, self.flat(x)) for x in _grid(self.lo, self.hi, self.n, self.auto)]
+
+    # Limits
+
+    def excess(self, x, lim):
+        """How far x is past the limit, relative; negative inside, None if unknown."""
+        flat = self.flat(x)
+        if isinstance(flat, Exception):
+            return None
+        data = {**self.data[x], self.key: x} if lim.field == self.name else self.data[x]
+        return limit_excess(self.calc, self.kwargs, data, flat, lim)
+
+    def worst(self, x):
+        """Largest excess over all limits; inf when it cannot be computed."""
+        over = [self.excess(x, lim) for lim in self.limits]
+        if isinstance(self.flat(x), Exception) or None in over:
+            return math.inf
+        return max(over, default=-1.0)
+
+    def allowed(self, x):
+        return self.worst(x) <= SLACK
+
+    def _check_limits(self, pts):
+        """Stop at names or units that never match a result."""
+        ok = [x for x, f in pts if not isinstance(f, Exception)]
+        for lim in self.limits:
+            if ok and all(self.excess(x, lim) is None for x in ok):
+                raise ValueError(f"'{lim.key}' is not a numeric result here. "
+                                 f"Options: {', '.join(k for k in self.cache[ok[0]] if self._numeric(k, ok))}")
+
+    def _numeric(self, k, ok):
+        return any(k in self.cache[x] and _float(self.cache[x][k]) is not None for x in ok)
+
+    def _boundary(self, inside, outside):
+        """Last allowed point between an allowed and a refused one."""
+        if math.isfinite(self.worst(outside)) and self.worst(inside) < 0:
+            from scipy.optimize import brentq
+            x = brentq(lambda t: min(self.worst(t), 1e6), inside, outside, xtol=1e-10 * abs(inside or 1), rtol=1e-10)
+            if self.allowed(x):
+                return x
+        for _ in range(50):
+            if abs(outside - inside) <= 1e-9 * abs(inside or 1):
+                break
+            mid = (inside + outside) / 2
+            inside, outside = (mid, outside) if self.allowed(mid) else (inside, mid)
+        return inside
+
+    def _seed(self, xs):
+        """An allowed point between grid points, when no grid point is allowed."""
+        i = min(range(len(xs)), key=lambda j: self.worst(xs[j]))
+        if math.isinf(self.worst(xs[i])):
+            return None
+        a, b = xs[max(i - 1, 0)], xs[min(i + 1, len(xs) - 1)]
+        x = _refine(lambda t: min(self.worst(t), 1e6), a, b, (b - a) * 1e-6)
+        if self.allowed(x):
+            return x
+        x = min((x, xs[i]), key=self.worst)
+        over = max(self.limits, key=lambda lim: self.excess(x, lim))
+        raise ValueError(f"No {self.key} from {self._x_text(self.lo)} to {self._x_text(self.hi)} {self.sw.unit}".rstrip()
+                         + f" meets the limits. The closest, {self.key} = {self._x_text(x)} {self.sw.unit}".rstrip()
+                         + f", breaks {over}.")
 
     def outputs(self):
         """Numeric results that change across the range (for the menu)."""
@@ -89,47 +329,78 @@ class Search:
         if not ok:
             raise ValueError(f"Every point failed. {self._errors()[0]}")
         names = [k for k in dict.fromkeys(k for f in ok for k in f) if self._candidate(ok, k)]
-        want = sweep.normalize(text)
-        hits = [n for n in names if sweep.normalize(n) == want] or \
-               [n for n in names if sweep.normalize(n).startswith(want)]
+        hits = names_like(self.calc, self.kwargs, text, names)
         if not hits:
             raise ValueError(f"'{text}' is not a numeric output. Options: {', '.join(names)}")
         return hits[0]
 
     def run(self, target, sense):
-        key = target if target in self.outputs() else self.match(target)
+        outputs = self.outputs()
+        own = target == self.key or target not in outputs and sweep.normalize(target) == sweep.normalize(self.key)
+        if own and not self.limits:
+            raise ValueError(f"{self.key} is the input being searched; add a limit on a result (e.g. T2=l=400K)")
+        key = self.key if own else target if target in outputs else self.match(target)
         sign = 1 if sense == "min" else -1
         with _fine():
-            pts = [(x, self.value(x, key)) for x, _ in self.grid()]
-            good = [(x, y) for x, y in pts if y is not None]
-            if not good:
-                raise ValueError(f"{key} could not be computed in this range")
-            i = min(range(len(pts)), key=lambda j: math.inf if pts[j][1] is None else sign * pts[j][1])
-            best = pts[i]
-            worst = max(sign * y for _, y in good) + (self.hi - self.lo or 1)
-            a, b = pts[max(i - 1, 0)][0], pts[min(i + 1, len(pts) - 1)][0]
-            x = _refine(lambda t: _or(self.value(t, key), sign, worst), a, b, (self.hi - self.lo) * 1e-5)
-            y = self.value(x, key)
-            if y is not None and sign * y < sign * best[1]:
-                best = (x, y)
-            curve = sorted((t, _float(f[key])) for t, f in self.cache.items()
-                           if not isinstance(f, Exception) and key in f)
+            self._check_limits(self.grid())
+            best = self._best(key, sign)
+            active = [lim for lim in self.limits if abs(self.excess(best[0], lim)) <= ACTIVE_TOL]
+            curve = sorted((t, self.value(t, key), self.allowed(t)) for t in self.data if self.value(t, key) is not None)
         set_prefix(None)
         res = self.compute(self.calc, {**self.kwargs, self.name: best[0]})
         flat = sweep.flatten(res)
         text, unit, _ = flat.get(key, (num(best[1]), "", False))
         x_text = f"{self._x_text(best[0])} {self.sw.unit}".rstrip()
-        res.summary = f"{SENSES[sense]} {key} = {text} {unit}".rstrip() + f" at {self.key} = {x_text}"
-        if max(y for _, y in good) == min(y for _, y in good):
-            res.notes.append(f"{key} does not change with {self.key} in this range.")
-        elif min(best[0] - self.lo, self.hi - best[0]) <= (self.hi - self.lo) * 1e-4:
-            res.notes.append(f"The {SENSES[sense].lower()} is at the edge of the range; widen it to check.")
-        failed = sum(isinstance(f, Exception) for _, f in self.grid())
-        if failed:
-            res.notes.append(f"{failed} of {GRID} search points failed (e.g. {self._errors()[0]}).")
+        res.summary = f"{SENSES[sense]} {key} = {x_text}" if own else \
+            f"{SENSES[sense]} {key} = {text} {unit}".rstrip() + f" at {self.key} = {x_text}"
+        if active:
+            res.summary += f", limited by {' and '.join(map(str, active))}"
+        res.notes += self._notes(best, [y for _, y, ok in curve if ok], active, key, sense)
         res.plot_name = f"{self.calc.id}_{sense}_{self.key}"
-        res.plot = lambda: _figure(self, curve, best, key, unit, sense, res.title)
+        if not own:
+            res.plot = lambda: _figure(self, curve, best, key, unit, sense, res.title)
         return res
+
+    def _best(self, key, sign):
+        xs = [x for x, _ in self.grid()]
+        good = [x for x in xs if self.allowed(x) and self.value(x, key) is not None]
+        if not good:
+            seed = self._seed(xs) if self.limits else None
+            if seed is None or self.value(seed, key) is None:
+                raise ValueError(f"{key} could not be computed in this range")
+            good, xs = [seed], sorted(xs + [seed])
+        score = lambda t: sign * self.value(t, key)
+        x = min(good, key=score)
+        top = max(map(score, good)) + (abs(score(x)) or 1)
+        i = xs.index(x)
+        a, b = xs[max(i - 1, 0)], xs[min(i + 1, len(xs) - 1)]
+        if self.limits:
+            a, b = (e if self.allowed(e) else self._boundary(x, e) for e in (a, b))
+        inner = x if key == self.key else _refine(lambda t: score(t) if self.allowed(t) and self.value(t, key) is not None else top,
+                        a, b, (b - a) * 1e-5)
+        tries = [x] + [t for t in (a, b, inner) if self.allowed(t) and self.value(t, key) is not None]
+        x = min(tries, key=score)
+        return x, self.value(x, key)
+
+    def _notes(self, best, ys, active, key, sense):
+        x, notes = best[0], []
+        if self.auto:
+            notes.append(f"{self.key} was not given: searched from {self._x_text(self.lo)} to {self._x_text(self.hi)} "
+                         f"{self.sw.unit}".rstrip() + ".")
+        if max(ys) == min(ys):
+            notes.append(f"{key} does not change with {self.key} in this range.")
+        elif not active and min(x - self.lo, self.hi - x) <= (self.hi - self.lo) * 1e-4:
+            notes.append(f"The {SENSES[sense].lower()} is at the edge of the range"
+                         + ("." if self.auto else "; widen it to check."))
+        work = [d["w_net"] for d in self.data.values() if self.calc.group == CYCLES and "eta_carnot" in d]
+        if work and self.data[x]["w_net"] < 0.5 * max(work):
+            share = 100 * self.data[x]["w_net"] / max(work)
+            notes.append(f"The net work here is only {share:.0f} % of the largest in this range; "
+                         "a limit on it (w_net=g=...) may give a more useful design.")
+        failed = sum(isinstance(f, Exception) for _, f in self.grid())
+        if failed and not self.auto:
+            notes.append(f"{failed} of {self.n} search points failed (e.g. {self._errors()[0]}).")
+        return notes
 
     def _x_text(self, x):
         try:
@@ -140,6 +411,10 @@ class Search:
             return f"{x:.6g}"
 
 
+def _plain(name):
+    return re.sub(r"[()_]", "", sweep.normalize(name))
+
+
 def _float(cell):
     text, unit, _ = cell
     try:
@@ -148,11 +423,9 @@ def _float(cell):
         return None
 
 
-def _or(y, sign, worst):
-    return worst if y is None else sign * y
-
-
-def _linspace(a, b, n):
+def _grid(a, b, n, log=False):
+    if log:
+        return [a] + [a * (b / a) ** (i / (n - 1)) for i in range(1, n - 1)] + [b]
     return [a + (b - a) * i / (n - 1) for i in range(n)]
 
 
@@ -165,12 +438,16 @@ def _refine(f, a, b, tol):
 
 def _figure(search, curve, best, key, unit, sense, title):
     import matplotlib.pyplot as plt
-    xs = [search._x_text(x) for x, _ in curve]
-    ys = [y for _, y in curve]
+    xs = [float(search._x_text(x)) for x, _, _ in curve]
+    ys = [y for _, y, _ in curve]
+    outside = [not ok for _, _, ok in curve]
     scale = 1000 if unit in _UNKILO else 1
     fig, ax = plt.subplots()
-    ax.plot([float(x) for x in xs], [y / scale for y in ys], marker="o", markersize=3, label=key)
-    ax.plot([float(search._x_text(best[0]))], [best[1] / scale], marker="*", markersize=14, linestyle="none",
+    ax.plot(xs, [y / scale for y in ys], marker="o", markersize=3, label=key)
+    if any(outside):
+        ax.plot([x for x, o in zip(xs, outside) if o], [y / scale for y, o in zip(ys, outside) if o], marker="x",
+                linestyle="none", color="gray", label="outside the limits")
+    ax.plot([float(search._x_text(best[0]))], [best[1] / scale], marker="o", markersize=9, linestyle="none", zorder=5,
             label=f"{SENSES[sense].lower()}")
     x_unit = search.sw.unit
     ax.set_xlabel(f"{search.key} ({x_unit})" if x_unit else search.key)

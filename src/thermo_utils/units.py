@@ -23,6 +23,7 @@ SPECIFIC_VOLUME = "specific_volume"
 VOLUME = "volume"
 MASS = "mass"
 ENERGY = "energy"
+VOLUMETRIC_ENERGY = "volumetric_energy"
 
 BTU = 1055.05585262
 LB = 0.45359237
@@ -84,6 +85,7 @@ for _kind, _molar in _SPECIFIC.items():
 _FACTORS[VOLUME] = {"m3": 1.0, "l": 1e-3, "dm3": 1e-3, "cm3": 1e-6, "ml": 1e-6, "ft3": FT3, "in3": 1.6387064e-5}
 _FACTORS[MASS] = {"kg": 1.0, "g": 1e-3, "lb": LB}
 _FACTORS[ENERGY] = {"j": 1.0, "kj": 1e3, "mj": 1e6, "btu": BTU, "kcal": 4184.0, "cal": 4.184}
+_FACTORS[VOLUMETRIC_ENERGY] = {"j/m3": 1.0, "kj/m3": 1e3, "mj/m3": 1e6, "btu/ft3": BTU / FT3}
 
 
 def set_molar_mass(mw):
@@ -114,7 +116,7 @@ _ALIASES = {
     "°f": "f", "ºf": "f", "degf": "f",
     "°r": "r", "ºr": "r", "kelvin": "k",
     "m³/mol": "m3/mol", "cm³/mol": "cm3/mol", "dm³/mol": "dm3/mol", "m³/kmol": "m3/kmol",
-    "kgf/cm²": "kgf/cm2", "j/m²": "j/m2", "mj/m²": "mj/m2", "mol/m³": "mol/m3", "mol/dm³": "mol/dm3",
+    "kgf/cm²": "kgf/cm2", "j/m²": "j/m2", "j/m³": "j/m3", "kj/m³": "kj/m3", "mj/m³": "mj/m3", "btu/ft³": "btu/ft3", "mj/m²": "mj/m2", "mol/m³": "mol/m3", "mol/dm³": "mol/dm3",
 }
 _ALIASES.update({"m³/kg": "m3/kg", "cm³/g": "cm3/g", "ft³/lb": "ft3/lb", "ft³/lbmol": "ft3/lbmol",
                  "m³": "m3", "dm³": "dm3", "cm³": "cm3", "ft³": "ft3", "in³": "in3", "cc": "cm3",
@@ -131,7 +133,7 @@ DEFAULT_INPUT_UNITS = {
     MOLAR_FLOW: "mol/s", POWER: "kW", DIMENSIONLESS: "",
     LENGTH: "m", SURFACE_TENSION: "mN/m", CONCENTRATION: "mol/L",
     SPECIFIC_ENERGY: "kJ/kg", SPECIFIC_ENTROPY: "kJ/(kg·K)", SPECIFIC_VOLUME: "m3/kg",
-    VOLUME: "L", MASS: "kg", ENERGY: "kJ",
+    VOLUME: "L", MASS: "kg", ENERGY: "kJ", VOLUMETRIC_ENERGY: "kJ/m3",
 }
 
 
@@ -155,6 +157,7 @@ class DisplayUnits:
     volume: str = "L"
     mass: str = "kg"
     energy: str = "kJ"
+    volumetric_energy: str = "kJ/m³"
     min_decimals: int = 4
     follow_typed: bool = True
     hide_logo: bool = False
@@ -247,7 +250,7 @@ _LABELS = {
     "kmol/min": "kmol/min",
     "w": "W", "kw": "kW", "mw": "MW", "hp": "hp", "cv": "cv", "kj/h": "kJ/h", "tr": "TR",
     "m": "m", "cm": "cm", "mm": "mm", "um": "µm", "µm": "µm", "nm": "nm", "in": "in",
-    "n/m": "N/m", "mn/m": "mN/m", "dyn/cm": "dyn/cm", "j/m2": "J/m²", "mj/m2": "mJ/m²",
+    "n/m": "N/m", "mn/m": "mN/m", "dyn/cm": "dyn/cm", "j/m2": "J/m²", "j/m3": "J/m³", "kj/m3": "kJ/m³", "mj/m3": "MJ/m³", "btu/ft3": "Btu/ft³", "mj/m2": "mJ/m²",
     "mol/l": "mol/L", "mmol/l": "mmol/L", "mol/m3": "mol/m³", "mol/dm3": "mol/dm³",
     "m3": "m³", "l": "L", "dm3": "dm³", "cm3": "cm³", "ml": "mL", "ft3": "ft³", "in3": "in³",
     "kg": "kg", "g": "g", "lb": "lb", "j": "J", "kj": "kJ", "mj": "MJ", "btu": "Btu", "kcal": "kcal", "cal": "cal",

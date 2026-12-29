@@ -10,7 +10,7 @@ from thermo_utils.units import apply_prefix, choose_prefix, set_prefix, to_si
 
 MISSING = "—"
 MAX_2D = 20
-_GREEK = {"η": "eta", "ε": "eps", "φ": "phi", "γ": "gamma", "ω": "omega", "Δ": "d", "ξ": "xi"}
+_GREEK = {"η": "eta", "ε": "eps", "φ": "phi", "γ": "gamma", "ω": "omega", "Δ": "d", "ξ": "xi", "σ": "sigma"}
 _PREFERRED_Y = ("eta", "cop")
 _AT = re.compile(r" at ([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?) ?([^\s,)]+)")
 
@@ -92,15 +92,22 @@ def _run2(calc, kwargs, names, compute):
             raise ValueError(f"{key}: a:b is a search range; to sweep two inputs use start:step:stop or lists")
         if len(sw.values) > MAX_2D:
             raise ValueError(f"{key}: {len(sw.values)} points; with two swept inputs the limit is {MAX_2D} each")
+    return grid(calc, sws, keys,
+                lambda i, j: compute(calc, {**kwargs, names[0]: sws[0].values[i], names[1]: sws[1].values[j]}),
+                f"{calc.title} — sweep of {keys[0]} and {keys[1]}", f"{calc.id}_sweep_{keys[0]}_{keys[1]}")
+
+
+def grid(calc, sws, keys, point, title, plot_name):
+    """Results over two inputs; point(i, j) runs one pair."""
     (s1, s2), (k1, k2) = sws, keys
     points, errors, results, xs1, xs2 = [], [], [], [], []
-    for v1, t1 in zip(s1.values, s1.labels):
-        for v2, t2 in zip(s2.values, s2.labels):
+    for i, (v1, t1) in enumerate(zip(s1.values, s1.labels)):
+        for j, (v2, t2) in enumerate(zip(s2.values, s2.labels)):
             set_prefix(None)
             xs1.append(t1)
             xs2.append(t2)
             try:
-                results.append(compute(calc, {**kwargs, names[0]: v1, names[1]: v2}))
+                results.append(point(i, j))
                 flat = _relabel(flatten(results[-1]), v1, s1.kind, k1)
                 points.append(_relabel(flat, v2, s2.kind, k2))
             except Exception as exc:
@@ -112,8 +119,8 @@ def _run2(calc, kwargs, names, compute):
         raise ValueError(f"Every point failed. {errors[0]}")
     const, vary = _split_keys(points, ok, keys)
     vary = [k for k in vary if not _copies_x(points, xs1, s1.unit, k) and not _copies_x(points, xs2, s2.unit, k)]
-    res = Result(f"{calc.title} — sweep of {k1} and {k2}", sections_first=True,
-                 plot_name=f"{calc.id}_sweep_{k1}_{k2}", model=results[0].model, equations=results[0].equations)
+    res = Result(title, sections_first=True, plot_name=plot_name, model=results[0].model,
+                 equations=results[0].equations)
     rows = res.section("Constant")
     for k in const:
         text, unit, given = ok[0][k]
@@ -251,8 +258,13 @@ def _item_key(q, item):
 _NOT_BEFORE = {"in", "of", "at", "for", "to", "ln", "log", "exp"}
 
 
+SYMBOLS = {"COP (refrigerator) = q_L/w_c": "COP", "COP (heat pump) = q_H/w_c": "COP_hp"}
+
+
 def short(label):
     """'Net work w_net' -> 'w_net'; other labels stay."""
+    if label in SYMBOLS:
+        return SYMBOLS[label]
     words = label.split()
     if len(words) < 2 or any(c in label for c in "=()") or " at " in label:
         return label
@@ -302,7 +314,7 @@ def match_y(res, text):
 def figure(res):
     import matplotlib.pyplot as plt
     if res.data.get("grid"):
-        return _figure2(res)
+        return _figure_curves(res) if res.data["grid"].get("curves") else _figure2(res)
     _, headers, rows = res.tables[0]
     j = next(i for i, h in enumerate(headers) if h.partition("\n")[0] == res.y)
     xs, ys = [], []
@@ -324,18 +336,44 @@ def _axis(header):
     return f"{q} ({unit})" if unit else q
 
 
+def common_prefix(texts):
+    """Numbers and unit of 'value unit' texts, all with the same energy prefix."""
+    kilo = choose_prefix(texts)
+    if kilo is not None:
+        texts = [apply_prefix(t, kilo) for t in texts]
+    return [t.partition(" ")[0] for t in texts], next((t.partition(" ")[2] for t in texts if t), "")
+
+
+def _values(res):
+    texts, unit = common_prefix([f"{p[res.y][0]} {p[res.y][1]}".strip() if p and res.y in p else ""
+                                 for p in res.data["grid"]["points"]])
+    return [float(t) if _is_number(t) else math.nan for t in texts], unit
+
+
+def _figure_curves(res):
+    """One curve of y per fluid over the swept input."""
+    import matplotlib.pyplot as plt
+    g = res.data["grid"]
+    (k1, _), (u1, _), (xs, fluids) = g["keys"], g["units"], g["labels"]
+    ys, unit = _values(res)
+    fig, ax = plt.subplots()
+    for j, name in enumerate(fluids):
+        ax.plot([float(x) for x in xs], ys[j::len(fluids)], marker="o", markersize=4, label=name)
+    ax.set_xlabel(_axis(f"{k1}\n{u1}"))
+    ax.set_ylabel(_axis(f"{res.y}\n{unit}"))
+    ax.set_title(f"{res.title.partition(' — ')[0]} — {res.y} by fluid")
+    ax.legend()
+    fig.tight_layout()
+    return fig
+
+
 def _figure2(res):
     """Filled contour of y over the two swept inputs."""
     import matplotlib.pyplot as plt
     import numpy as np
     g = res.data["grid"]
     (k1, k2), (u1, u2), (l1, l2) = g["keys"], g["units"], g["labels"]
-    texts = [f"{p[res.y][0]} {p[res.y][1]}".strip() if p and res.y in p else "" for p in g["points"]]
-    kilo = choose_prefix(texts)
-    if kilo is not None:
-        texts = [apply_prefix(t, kilo) for t in texts]
-    unit = next((t.partition(" ")[2] for t in texts if t), "")
-    zs = [float(t.partition(" ")[0]) if t and _is_number(t.partition(" ")[0]) else np.nan for t in texts]
+    zs, unit = _values(res)
     x1, x2 = np.array(l1, dtype=float), np.array(l2, dtype=float)
     X, Y = np.meshgrid(x1, x2, indexing="ij")
     Z = np.ma.masked_invalid(np.array(zs).reshape(len(x1), len(x2)))

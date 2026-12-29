@@ -16,7 +16,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from thermo_utils import (
-    __version__, activity, calcs, cycles, drawing, equations, hx, optimize, plots, properties, psychro, settings, steplog,
+    __version__, activity, calcs, compare, cycles, drawing, equations, hx, optimize, plots, properties, psychro, settings, steplog,
     substances, sweep,
 )
 from thermo_utils.result import harmonize
@@ -1038,9 +1038,9 @@ def run(
     v_unit: str = typer.Option(None, "--V-unit", help="Display unit for molar volume"),
     decimals: int = typer.Option(None, "--decimals", help="Minimum decimal places shown (2-8, default 4)"),
     details: bool = typer.Option(False, "--details", help="Print the step-by-step calculation log"),
-    y: str = typer.Option(None, "--y", help="Sweep: output on the plot y axis or in the 2-input table (default eta or COP)"),
-    maximize: str = typer.Option(None, "--max", help="Find the value in a:b that maximizes this output"),
-    minimize: str = typer.Option(None, "--min", help="Find the value in a:b that minimizes this output"),
+    y: str = typer.Option(None, "--y", help="Sweep or list of fluids: output to plot and tabulate (default eta or COP)"),
+    maximize: str = typer.Option(None, "--max", help="Maximize this output; limits as key=l=value (at most), key=g=value (at least)"),
+    minimize: str = typer.Option(None, "--min", help="Minimize this output; same limits as --max"),
 ):
     """Run one calculation without the menu."""
     given = {}
@@ -1059,9 +1059,11 @@ def run(
         except ValueError as exc:
             console.print(f"[red]Error: {exc}[/red]")
             raise typer.Exit(1)
-    loose = []
+    loose, limits = [], []
     for item in args or []:
-        if "=" in item:
+        if optimize.LIMIT.fullmatch(item):
+            limits.append(item)
+        elif "=" in item:
             k, v = item.split("=", 1)
             given[k.strip().lower()] = v
         else:
@@ -1081,26 +1083,35 @@ def run(
         raise typer.Exit(1)
     kwargs = {}
     try:
-        for f in calc.fields:
-            key = f.name.rstrip("_").lower()
-            kwargs[f.name] = calcs.parse_value(f, given.pop(key, ""))
+        texts = {f.name: given.pop(f.name.rstrip("_").lower(), "") for f in calc.fields}
+        fluids = compare.find(calc, texts)
+        if not fluids:
+            kwargs = {f.name: calcs.parse_value(f, texts[f.name]) for f in calc.fields}
         if given:
             raise ValueError(f"Unknown inputs: {', '.join(given)}")
         if maximize and minimize:
             raise ValueError("use --max or --min, not both")
+        if limits and not fluids and not (maximize or minimize):
+            raise ValueError(f"limits ({limits[0]}) need --max <output> or --min <output>")
         if maximize or minimize:
             if y is not None:
                 console.print("[yellow]--y is for sweeps; with --max/--min the plot shows the optimized output.[/yellow]\n")
                 y = None
-            search = optimize.Search(calc, kwargs, optimize.find(kwargs), _compute)
+        if fluids:
             with busy("Calculating"):
+                res = compare.run(calc, compare.prepare(calc, texts, *fluids, limits), _compute, maximize or minimize,
+                                  "max" if maximize else "min" if minimize else None)
+        elif maximize or minimize:
+            limits = [optimize.parse_limit(calc, item) for item in limits]
+            with busy("Calculating"):
+                search = optimize.prepare(calc, kwargs, limits, _compute)
                 res = search.run(maximize or minimize, "max" if maximize else "min")
         else:
             with busy("Calculating"):
                 res = compute(calc, kwargs)
         if y is not None:
             if not res.plot_y:
-                raise ValueError("--y needs a sweep (e.g. T1=100:50:300C)")
+                raise ValueError("--y needs a sweep (e.g. T1=100:50:300C) or a list of fluids")
             sweep.set_y(res, sweep.match_y(res, y))
     except Exception as exc:
         console.print(f"[red]Error: {exc}[/red]")

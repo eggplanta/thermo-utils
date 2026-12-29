@@ -16,7 +16,7 @@ from thermo_utils.steplog import K, q
 from thermo_utils.units import num
 from thermo_utils.units import (
     DIMENSIONLESS as D, ENERGY, MASS, MASS_FLOW, POWER, PRESSURE as P, SPECIFIC_ENERGY as E,
-    SPECIFIC_ENTROPY as S, SPECIFIC_VOLUME as V, TEMPERATURE as T, TYPED, VOLUME, R, display, fmt, from_si,
+    SPECIFIC_ENTROPY as S, SPECIFIC_VOLUME as V, TEMPERATURE as T, TYPED, VOLUME, VOLUMETRIC_ENERGY, R, display, fmt, from_si,
     label as unit_label, set_molar_mass,
 )
 
@@ -508,11 +508,12 @@ def refrigeration(f, p):
     if log.on():
         log.step("Energy balance (steady flow: q − w = Δh)")
         log.line("w_c = h2 − h1 = {}   q_L = h1 − h4 = {}   q_H = h2 − h3 = {}", q(w_c, E), q(q_l, E), q(q_h, E))
+        log.line("q_vol = q_L/v1 = {}", q(q_l / s1["v"], VOLUMETRIC_ENERGY))
         log.line("COP = q_L/w_c = {}   COP_hp = q_H/w_c = {}", num(q_l / w_c), num(q_h / w_c))
         log.line("COP_Carnot = T_evap/(T_cond − T_evap) = {}/({} − {}) = {}", K(t_evap), K(t_cond), K(t_evap),
                  num(t_evap / (t_cond - t_evap)))
     out = _flat([s1, s2, s3, s4]) | dict(
-        w_c=w_c, q_L=q_l, q_H=q_h, COP=q_l / w_c, COP_hp=q_h / w_c, COP_carnot=t_evap / (t_cond - t_evap),
+        w_c=w_c, q_L=q_l, q_H=q_h, q_vol=q_l / s1["v"], COP=q_l / w_c, COP_hp=q_h / w_c, COP_carnot=t_evap / (t_cond - t_evap),
         T_evap=t_evap, T_cond=t_cond, T2s=t2s, eta_c=p["eta_c"], dT_sh=sh, dT_sc=sc,
     )
     m = p.get("mdot")
@@ -931,7 +932,8 @@ MODELS = {
     ], [
         Var("T_evap", "Evaporator temperature (saturation)", T), Var("T_cond", "Condenser temperature (saturation)", T),
         Var("w_c", "Compressor work w_c", E), Var("q_L", "Refrigeration effect q_L", E),
-        Var("q_H", "Heat rejected q_H", E), Var("COP", "COP (refrigerator) = q_L/w_c", D),
+        Var("q_H", "Heat rejected q_H", E),
+        Var("q_vol", "Volumetric capacity q_vol", VOLUMETRIC_ENERGY), Var("COP", "COP (refrigerator) = q_L/w_c", D),
         Var("COP_hp", "COP (heat pump) = q_H/w_c", D), Var("COP_carnot", "Carnot COP (T_evap, T_cond)", D),
         Var("T2s", "T2s (isentropic)", T), Var("Qdot_L", "Cooling capacity Q̇_L", POWER),
         Var("Qdot_H", "Heat rate rejected Q̇_H", POWER), Var("Wdot", "Compressor power Ẇ", POWER),
@@ -1044,6 +1046,13 @@ def solve(model, fluid, given):
                            if v not in combo and v.default is not None and v.kind != D}
                 return sols, assumed
     raise ValueError("No solution: the data are inconsistent, out of range or not enough to fix the cycle.")
+
+
+def values_missing(model, given):
+    """How many more values fix the cycle (0 or less: already fixed)."""
+    keys = {v.key for v in model.primaries}
+    required = sum(v.default is REQUIRED and v.key not in given for v in model.primaries)
+    return required - sum(k not in keys for k in given)
 
 
 def _full_rank(jac, n):
@@ -1399,7 +1408,7 @@ def equations(model, fluid, out):
     if m == "refrigeration":
         lines += ["1: saturated vapor at P1 (or T_evap + ΔT_sh)     3: saturated liquid at P2 (or T_cond − ΔT_sc)",
                   "s2s = s1     w_c = h2 − h1 = (h2s − h1)/ηc     h4 = h3 (throttling)",
-                  "q_L = h1 − h4     q_H = h2 − h3     COP = q_L/w_c     COP_hp = q_H/w_c = COP + 1",
+                  "q_L = h1 − h4     q_H = h2 − h3     COP = q_L/w_c     COP_hp = q_H/w_c = COP + 1     q_vol = q_L/v1",
                   "COP_Carnot = T_evap/(T_cond − T_evap)     Q̇_L = ṁ·q_L     Ẇ = ṁ·w_c"]
     if m == "heat-v":
         lines += ["q = u2 − u1 = " + ("cv(T2 − T1)" if cold else "∫cv dT"), "P2/P1 = T2/T1   (v = const)"]
