@@ -71,26 +71,31 @@ def split_fluids(text):
     return names
 
 
+def names_in(calc, text):
+    """Fluids typed in one input, checked."""
+    names = split_fluids(text)
+    if len(names) > 1 and calc.id in SKIP:
+        raise ValueError(f"{calc.id} takes one substance at a time")
+    if len({n.lower() for n in names}) < len(names):
+        raise ValueError("The same fluid appears twice in the list")
+    if len(names) > MAX_FLUIDS:
+        raise ValueError(f"{len(names)} fluids; the limit is {MAX_FLUIDS}")
+    return names
+
+
 def find(calc, texts):
     """(field name, fluids) of the input with a list of fluids, or None."""
     lists = {}
     for f in calc.fields:
         if f.type == SUBSTANCE and any(c in texts[f.name] for c in ",;"):
-            names = split_fluids(texts[f.name])
+            names = names_in(calc, texts[f.name])
             if len(names) > 1:
                 lists[f.name] = names
     if not lists:
         return None
     if len(lists) > 1:
         raise ValueError(f"Compare fluids in one input at a time (got {', '.join(lists)})")
-    if calc.id in SKIP:
-        raise ValueError(f"{calc.id} takes one substance at a time")
-    name, names = next(iter(lists.items()))
-    if len({n.lower() for n in names}) < len(names):
-        raise ValueError("The same fluid appears twice in the list")
-    if len(names) > MAX_FLUIDS:
-        raise ValueError(f"{len(names)} fluids; the limit is {MAX_FLUIDS}")
-    return name, names
+    return next(iter(lists.items()))
 
 
 def prepare(calc, texts, name, names, limits):

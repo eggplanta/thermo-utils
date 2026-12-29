@@ -16,9 +16,12 @@ FINE_GRID = 17
 SENSES = {"max": "Maximum", "min": "Minimum"}
 
 
-# Limits: key=l=value (at most), key=g=value (at least)
+# Limits: key=l=value or key<=value (at most), key=g=value or key>=value (at least)
 
-LIMIT = re.compile(r"\s*([^=\s]+)\s*=([lg])=\s*(.+?)\s*", re.IGNORECASE)
+_KEY, _OP = r"[^=<>≤≥\s,;]+", r"=[lg]=|<=|>=|≤|≥"
+LIMIT = re.compile(rf"\s*({_KEY})\s*({_OP})\s*([^=<>≤≥]+?)\s*", re.IGNORECASE)
+_NEXT_LIMIT = re.compile(rf"[\s,;]+(?={_KEY}\s*(?:{_OP}))", re.IGNORECASE)
+_OPS = {"=l=": "l", "<=": "l", "≤": "l", "=g=": "g", ">=": "g", "≥": "g"}
 SIGNS = {"l": "≤", "g": "≥"}
 ACTIVE_TOL = 1e-5
 SLACK = 1e-7
@@ -39,11 +42,11 @@ class Limit:
 
 
 def parse_limit(calc, item):
-    """'x6=g=0.88' -> Limit; None when the item is not a limit."""
+    """'x6=g=0.88' or 'x6>=0.88' -> Limit; None when the item is not a limit."""
     m = LIMIT.fullmatch(item)
     if not m:
         return None
-    lim = Limit(m.group(1), m.group(2).lower(), m.group(3))
+    lim = Limit(m.group(1), _OPS[m.group(2).lower()], m.group(3))
     f = next((f for f in calc.fields if f.name.rstrip("_").lower() == lim.key.lower()), None)
     if f and f.type in (QUANTITY, NUMBER):
         lim.key, lim.field, lim.kind = f.name.rstrip("_"), f.name, f.qkind
@@ -52,6 +55,15 @@ def parse_limit(calc, item):
         if unit:
             display.adopt(f.qkind, unit, name=f.name)
     return lim
+
+
+def split_limits(text):
+    """'x4>=0.88, T2=l=120C' -> one text per limit."""
+    items = [t.strip(" ,;") for t in _NEXT_LIMIT.split(text) if t.strip(" ,;")]
+    for item in items:
+        if not LIMIT.fullmatch(item):
+            raise ValueError(f"could not read '{item}'; use key>=value or key<=value (e.g. x4>=0.88, T2<=120C)")
+    return items
 
 
 def _same_scale(lim, text, unit):
@@ -153,6 +165,38 @@ def prepare(calc, kwargs, limits, compute):
                          "write the one to search as a range a:b")
     raise ValueError("--max/--min need one input to search: a range (P3=1:15MPa) or both limits "
                      "(P3=g=1MPa P3=l=15MPa)")
+
+
+# Inputs that can be searched in each cycle, with the inputs that fix the same thing
+_GAS = {"T1": "T1", "P1": "P1 P4", "r": "r T2 P2", "T3": "T3 P3"}
+SEARCH_OVER = {
+    "otto": _GAS,
+    "diesel": {**_GAS, "r": "r T2 P2 P3", "T3": "T3 rc"},
+    "brayton": {"rp": "rp P2 T2", "T1": "T1", "T3": "T3"},
+    "brayton-regen": {"rp": "rp P2 T2", "T1": "T1", "T4": "T4"},
+    "rankine": {"P3": "P3", "P1": "P1 T1", "T3": "T3 x3"},
+    "rankine-reheat": {"P4": "P4", "P3": "P3", "P1": "P1 T1", "T3": "T3 x3", "T5": "T5"},
+    "rankine-regen": {"P2": "P2", "P5": "P5", "P1": "P1 T1", "T5": "T5 x5"},
+    "refrigeration": {"T_evap": "T_evap P1", "T_cond": "T_cond P2"},
+}
+
+
+def search_over(calc, given):
+    """Inputs still open to a search."""
+    return [k for k, same in SEARCH_OVER.get(calc.id, {}).items() if not set(same.split()) & set(given)]
+
+
+def cycle_outputs(calc, given):
+    """Results of a cycle that can be the target, before it is solved."""
+    rates = cycles._RATES if not {"mdot", "Vd", "m"} & set(given) else set()
+    return [sweep.short(v.label) for v in cycles.MODELS[calc.id].outputs
+            if v.key not in given and v.key not in rates and not v.key.endswith("s") and "carnot" not in v.key.lower()]
+
+
+def natural_range(calc, kwargs, name, compute):
+    """Physical range of an input as (lo, hi) in SI, or None."""
+    auto = _auto(calc, kwargs, compute)
+    return auto[1:] if auto and auto[0] == name else None
 
 
 def _range(calc, name, lo, hi):

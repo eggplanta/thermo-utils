@@ -1048,11 +1048,19 @@ def solve(model, fluid, given):
     raise ValueError("No solution: the data are inconsistent, out of range or not enough to fix the cycle.")
 
 
+_RATES = {"Wdot", "Qdot_in", "Qdot_out", "Qdot_L", "Qdot_H", "mdot_bleed", "W_cycle"}
+
+
 def values_missing(model, given):
     """How many more values fix the cycle (0 or less: already fixed)."""
     keys = {v.key for v in model.primaries}
     required = sum(v.default is REQUIRED and v.key not in given for v in model.primaries)
-    return required - sum(k not in keys for k in given)
+    if "mdot" in keys:
+        sizes = "mdot" not in given
+    else:
+        sizes = (not {"Vd", "m"} & set(given)) + ("Wdot" in given and "rpm" not in given)
+    only_size = min(len(_RATES & set(given)), sizes)
+    return required - sum(k not in keys for k in given) + only_size
 
 
 def _full_rank(jac, n):

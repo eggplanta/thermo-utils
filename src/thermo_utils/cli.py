@@ -17,7 +17,7 @@ from rich.text import Text
 
 from thermo_utils import (
     __version__, activity, calcs, compare, cycles, drawing, equations, hx, optimize, plots, properties, psychro, settings, steplog,
-    substances, sweep,
+    substances, sweep, units,
 )
 from thermo_utils.result import harmonize
 from thermo_utils.units import num
@@ -427,9 +427,28 @@ def _read_line(read):
 
 # Interactive menu
 
+_TEXTS = {}
+
+
+def _read(f, text):
+    """Value of a field; keeps the text, and returns the first fluid when a list is typed."""
+    value = None
+    if f.type == calcs.SUBSTANCE and any(c in text for c in ",;"):
+        for name in reversed(compare.names_in(_CALC[0], text)):
+            value = calcs.parse_value(f, name)
+    else:
+        value = calcs.parse_value(f, text)
+    _TEXTS[f.name] = text
+    return value
+
+
+_CALC = [None]
+
+
 def _prompt_field(f):
     if f.type == calcs.CHOICE:
-        return select(f.label, [(k, v) for k, v in f.choices.items()], f.default)
+        _TEXTS[f.name] = select(f.label, [(k, v) for k, v in f.choices.items()], f.default)
+        return _TEXTS[f.name]
     hint = ""
     if f.type == calcs.QUANTITY:
         hint = f" [dim]({unit_label(DEFAULT_INPUT_UNITS[f.qkind]) or '-'} unless you type a unit)[/dim]"
@@ -442,7 +461,7 @@ def _prompt_field(f):
     while True:
         text = ask_text(f"  {f.label}{hint}")
         try:
-            return calcs.parse_value(f, text)
+            return _read(f, text)
         except Exception as exc:
             console.print(f"  [red]{exc}[/red]")
 
@@ -518,16 +537,40 @@ def _ask_cycle(calc):
     while True:
         text = ask_text(f"  Substance [dim]\\[default {default}][/dim]") or default
         try:
-            kwargs["sub"] = calcs.parse_value(f["sub"], text)
+            kwargs["sub"] = _read(f["sub"], text)
             break
         except Exception as exc:
             console.print(f"  [red]{exc}[/red]")
     if gas and select("Gas properties", [("cp(T)", "variable Cp(T), as in the air tables"),
                                          ("cold", "constant Cp (cold air-standard)")]) == "cold":
         text = ask_text("  k = cp/cv [dim]\\[default 1.4][/dim]") or "1.4"
-        kwargs["k"] = calcs.parse_value(f["k"], text)
+        kwargs["k"] = _read(f["k"], text)
     rows = [(key, desc, f[key]) if key else (None, desc, None) for key, desc in cycles.FORMS[model.id]]
-    return kwargs | form(rows)
+    if calc.id == "step":
+        return kwargs | form(rows)
+    return kwargs | form(rows, lambda out, marked: _check_cycle(calc, model, out, marked))
+
+
+def _given(kwargs):
+    return {k: v for k, v in kwargs.items() if v is not None and k not in ("sub", "k", "cp")}
+
+
+def _check_cycle(calc, model, out, marked):
+    """Errors shown in the form, so nothing typed is lost."""
+    if len(marked) > 1:
+        raise ValueError(None, f"Type x in only one input (got {', '.join(marked)}).")
+    if marked and (sweep.find(out) or len(compare.names_in(calc, _TEXTS["sub"])) > 1):
+        raise ValueError(None, "x needs one fluid and no ranges or lists in the other inputs.")
+    given = _given(out) | dict.fromkeys(marked, 1.0)
+    n = cycles.values_missing(model, given)
+    if n > 1:
+        raise ValueError(None, f"These values do not fix the cycle yet: {n} more are needed.")
+    if n == 1:
+        opens = optimize.search_over(calc, given)
+        tip = f", or type x in the one to optimize ({', '.join(opens)})" if opens and not marked else ""
+        raise ValueError(None, f"These values do not fix the cycle yet: one more is needed{tip}.")
+    if marked:
+        out["_search"] = marked[0]
 
 
 def _ask_hx(calc):
@@ -537,7 +580,7 @@ def _ask_hx(calc):
         while True:
             text = ask_text(f"  {key.capitalize()} fluid [dim]\\[default water][/dim]") or "water"
             try:
-                kwargs[key] = calcs.parse_value(f[key], text)
+                kwargs[key] = _read(f[key], text)
                 break
             except Exception as exc:
                 console.print(f"  [red]{exc}[/red]")
@@ -560,10 +603,13 @@ def _unit_hint(field):
     return unit_label(DEFAULT_INPUT_UNITS[field.qkind])
 
 
-def form(rows):
-    """Fill-in form: rows are (key, description, Field) or (None, header, None)."""
+def form(rows, check=None):
+    """Fill-in form: rows are (key, description, Field) or (None, header, None).
+
+    With check, one input can be marked with x to be optimized.
+    """
     if not sys.stdin.isatty():
-        return _form_lines(rows)
+        return _form_lines(rows, check)
     fields = [i for i, r in enumerate(rows) if r[0]]
     values = {r[0]: "" for r in rows if r[0]}
     kw = max(len(r[0]) for r in rows if r[0])
@@ -574,6 +620,8 @@ def form(rows):
     n_lines = height + 3 + (2 if scroll else 0)
     console.print("  [dim]Type what you know and leave the rest blank. Units are optional (27C, 100kPa, "
                   "800kJ/kg).[/dim]")
+    if check:
+        console.print("  [dim]Type [b]x[/b] in one input to find its best value (Maximize / Minimize).[/dim]")
     console.print("  [dim]↑ ↓ move   Enter next   Esc quit[/dim]")
 
     def line(text):
@@ -630,7 +678,7 @@ def form(rows):
                 elif key in ("\r", "\n"):
                     if name is None:
                         try:
-                            out = _parse_form(rows, values)
+                            out = _parse_form(rows, values, check)
                             break
                         except ValueError as exc:
                             bad, msg = exc.args if len(exc.args) == 2 else (None, str(exc))
@@ -653,33 +701,37 @@ def form(rows):
     finally:
         sys.stdout.write("\x1b[?25h")
         sys.stdout.flush()
-    sys.stdout.write(f"\x1b[{n_lines + 2}A\r\x1b[J")
+    sys.stdout.write(f"\x1b[{n_lines + (3 if check else 2)}A\r\x1b[J")
     sys.stdout.flush()
     console.print("  " + "   ".join(f"[b]{k}[/b] = {escape(v)}" for k, v in values.items() if v.strip()))
     return out
 
 
-def _parse_form(rows, values):
-    out = {}
+def _parse_form(rows, values, check=None):
+    out, marked = {}, []
     for key, _, field in rows:
-        if key and values[key].strip():
+        if key and check and values[key].strip().lower() == "x":
+            marked.append(key)
+        elif key and values[key].strip():
             try:
-                out[field.name] = calcs.parse_value(field, values[key])
+                out[field.name] = _read(field, values[key])
             except Exception as exc:
                 raise ValueError(key, f"{key}: {exc}")
-    if not out:
+    if not out and not marked:
         raise ValueError(None, "Type at least one value.")
+    if check:
+        check(out, marked)
     return out
 
 
-def _form_lines(rows):
+def _form_lines(rows, check=None):
     while True:
         values = {}
         for key, desc, field in rows:
             if key:
                 values[key] = ask_text(f"  {key} [dim]{desc} ({_unit_hint(field) or '-'})[/dim]")
         try:
-            return _parse_form(rows, values)
+            return _parse_form(rows, values, check)
         except ValueError as exc:
             console.print(f"  [red]{exc.args[-1]}[/red]")
 
@@ -725,6 +777,8 @@ def run_interactive(calc):
     display.reset()
     settings.apply_calc(calc.id)
     substances.NOTICES.clear()
+    _TEXTS.clear()
+    _CALC[0] = calc
     console.rule(f"[b]{calc.title}[/b]", style=ACCENT)
     if calc.help and calc.id != "delta":
         console.print(f"[dim]{calc.help}[/dim]")
@@ -733,12 +787,21 @@ def run_interactive(calc):
     else:
         kwargs = _ask_fields(calc)
     console.print()
+    marked = kwargs.pop("_search", None)
     names = sweep.find(kwargs)
-    goal = _ask_goal(calc, kwargs, names[0]) if len(names) == 1 else None
-    with busy("Calculating"):
-        res = goal.run(*goal.picked) if goal else compute(calc, kwargs)
+    texts = {f.name: _TEXTS.get(f.name, "") if kwargs.get(f.name) is not None else "" for f in calc.fields}
+    fluids = compare.find(calc, texts)
+    if marked:
+        res = _run_marked(calc, kwargs, marked)
+    elif fluids:
+        res = _run_fluids(calc, texts, fluids, names)
+    elif len(names) == 1:
+        res = _run_range(calc, kwargs, names[0])
+    else:
+        with busy("Calculating"):
+            res = compute(calc, kwargs)
     if res.data.get("grid") and len(res.plot_y) > 1:
-        sweep.set_y(res, select("Show", [(k, "") for k in res.plot_y], res.y))
+        sweep.set_y(res, select("Show", [(k, k) for k in res.plot_y], res.y))
         console.print()
     show_result(res, calc)
     return res
@@ -747,24 +810,125 @@ def run_interactive(calc):
 SWEEP_ALL, MAXIMIZE, MINIMIZE = "Calculate for all", "Maximize", "Minimize"
 
 
-def _ask_goal(calc, kwargs, name):
-    """Sweep all values, or search the range for a max/min."""
-    options = ([] if kwargs[name].search else [SWEEP_ALL]) + [MAXIMIZE, MINIMIZE]
+def _ask_goal(options):
     if sys.stdin.isatty():
         pick = buttons(options)
     else:
         key = select("Run", [(o.lower(), "") for o in options])
         pick = next(o for o in options if o.lower() == key)
     console.print()
+    return pick
+
+
+def _run_range(calc, kwargs, name):
+    """Sweep all values, or search the range for a max/min."""
+    pick = _ask_goal(([] if kwargs[name].search else [SWEEP_ALL]) + [MAXIMIZE, MINIMIZE])
     if pick == SWEEP_ALL:
-        return None
+        with busy("Calculating"):
+            return compute(calc, kwargs)
     search = optimize.Search(calc, kwargs, name, _compute)
     with busy("Finding the outputs"):
         outputs = search.outputs()
+    own = search.key
+    options = [(k, k) for k in outputs if k != own] + [(own, "the input itself; needs a limit")]
+    target = select(pick, options, sweep.default_y(outputs))
     sense = "max" if pick == MAXIMIZE else "min"
-    target = select(f"{pick}", [(k, "") for k in outputs], sweep.default_y(outputs))
-    search.picked = (target, sense)
-    return search
+
+    def run(limits):
+        parsed = [optimize.parse_limit(calc, x) for x in limits]
+        return optimize.Search(calc, kwargs, name, _compute, parsed).run(target, sense)
+
+    return _with_limits(run, needed=target == own)
+
+
+def _run_marked(calc, kwargs, name):
+    """Best value of the input marked with x."""
+    pick = _ask_goal([MAXIMIZE, MINIMIZE])
+    outputs = [k for k in optimize.cycle_outputs(calc, _given(kwargs)) if k != name]
+    target = select(pick, [(k, k) for k in outputs] + [(name, "the input itself; needs a limit")],
+                    sweep.default_y(outputs))
+    field = next(f for f in calc.fields if f.name == name)
+    with busy("Finding the range"):
+        natural = optimize.natural_range(calc, kwargs, name, _compute)
+    console.print(f"\n  [yellow]Without limits, {name} can go to values that make no physical sense.[/yellow]")
+    if natural:
+        console.print("  [dim]Press Enter to accept the physical range of this cycle.[/dim]")
+    sense = "max" if pick == MAXIMIZE else "min"
+    while True:
+        lo, hi = _ask_bounds(field, natural)
+
+        def run(limits):
+            parsed = [optimize.parse_limit(calc, x) for x in limits]
+            full = {**kwargs, name: optimize._range(calc, name, lo, hi)}
+            return optimize.Search(calc, full, name, _compute, parsed, auto=(lo, hi) == natural).run(target, sense)
+
+        try:
+            return _with_limits(run, needed=target == name)
+        except ValueError as exc:
+            console.print(f"  [red]{escape(str(exc))}[/red]")
+
+
+def _ask_bounds(field, natural):
+    """Lower and upper end of a search; both are needed when there is no natural range."""
+    unit = display.unit_for(field.qkind) if field.qkind else ""
+    while True:
+        ends = []
+        for i, word in enumerate(("min", "max")):
+            hint = f"{_unit_hint(field)} unless you type a unit" if field.qkind else "a number"
+            if natural:
+                shown = units.from_si(natural[i], unit, field.qkind) if field.qkind else natural[i]
+                hint += f"; default {shown:.6g} {unit_label(unit)}".rstrip()
+            while True:
+                text = ask_text(f"  {field.name} {word} [dim]({hint})[/dim]")
+                try:
+                    if not text and natural:
+                        ends.append(natural[i])
+                        break
+                    value = calcs.parse_value(field, text)
+                    if not isinstance(value, float):
+                        raise ValueError(f"Type one value for {field.name} {word}.")
+                    ends.append(value)
+                    break
+                except ValueError as exc:
+                    console.print(f"  [red]{escape(str(exc))}[/red]")
+        if ends[0] < ends[1]:
+            return tuple(ends)
+        console.print("  [red]The min must be below the max.[/red]")
+
+
+def _run_fluids(calc, texts, fluids, swept):
+    """One curve per fluid, or a table of fluids that can be ranked."""
+    def run(limits=(), target=None, sense=None):
+        return compare.run(calc, compare.prepare(calc, texts, *fluids, limits), _compute, target, sense)
+
+    pick = SWEEP_ALL if swept else _ask_goal([SWEEP_ALL, MAXIMIZE, MINIMIZE])
+    with busy("Calculating"):
+        res = run()
+    if pick == SWEEP_ALL:
+        return res
+    if not res.plot_y:
+        raise ValueError("No numeric result changes with the fluid")
+    target = select(pick, [(k, k) for k in res.plot_y], res.y)
+    return _with_limits(lambda limits: run(limits, target, "max" if pick == MAXIMIZE else "min"))
+
+
+def _with_limits(run, needed=False):
+    """Ask the limits and run; ask again when they cannot be read or met."""
+    hint = "e.g. x4>=0.88, T2<=120C" + ("" if needed else "; Enter to skip")
+    while True:
+        text = ask_text(f"  Limits [dim]({hint})[/dim]")
+        try:
+            limits = optimize.split_limits(text)
+            if needed and not limits:
+                raise ValueError("Type at least one limit.")
+            with busy("Calculating"):
+                res = run(limits)
+            console.print()
+            return res
+        except ValueError as exc:
+            if not text and not needed:
+                raise
+            console.print(f"  [red]{escape(str(exc))}[/red]")
 
 
 def compute(calc, kwargs):
@@ -930,7 +1094,7 @@ def menu():
         print_logo()
     console.print(
         "\nInputs accept units: [b]25 C[/b], [b]10 atm[/b], [b]300[/b] (default unit). "
-        "Substances by name, formula or CAS.\n"
+        "Substances by name, formula or CAS; a list ([b]R134a,R290[/b]) compares them.\n"
     )
     while True:
         items = []
@@ -1061,7 +1225,11 @@ def run(
             raise typer.Exit(1)
     loose, limits = [], []
     for item in args or []:
-        if optimize.LIMIT.fullmatch(item):
+        if m := optimize.LIMIT.fullmatch(item):
+            if not m.group(2).startswith("=") or not m.group(2).endswith("="):
+                op = "l" if m.group(2) in ("<=", "≤") else "g"
+                console.print(f"[red]Error: write the limit as {escape(f'{m.group(1)}={op}={m.group(3)}')}[/red]")
+                raise typer.Exit(1)
             limits.append(item)
         elif "=" in item:
             k, v = item.split("=", 1)
