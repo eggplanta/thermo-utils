@@ -561,8 +561,8 @@ def _check_cycle(calc, model, out, marked):
     """Errors shown in the form, so nothing typed is lost."""
     if len(marked) > 1:
         raise ValueError(None, f"Type x in only one input (got {', '.join(marked)}).")
-    if marked and (sweep.find(out) or len(compare.names_in(calc, _TEXTS["sub"])[0]) > 1):
-        raise ValueError(None, "x needs one fluid and no ranges or lists in the other inputs.")
+    if marked and sweep.find(out):
+        raise ValueError(None, "x needs no ranges or lists in the other inputs.")
     given = _given(out) | dict.fromkeys(marked, 1.0)
     n = cycles.values_missing(model, given)
     if n > 1:
@@ -794,9 +794,9 @@ def run_interactive(calc):
     texts = {f.name: _TEXTS.get(f.name, "") if kwargs.get(f.name) is not None else "" for f in calc.fields}
     fluids, warnings = compare.find(calc, texts)
     if marked:
-        res = _run_marked(calc, kwargs, marked)
+        res = _run_marked(calc, kwargs, marked, texts, fluids)
     elif fluids:
-        res = _run_fluids(calc, texts, fluids, names)
+        res = _run_fluids(calc, kwargs, texts, fluids, names)
     elif len(names) == 1:
         res = _run_range(calc, kwargs, names[0])
     else:
@@ -844,8 +844,8 @@ def _run_range(calc, kwargs, name):
     return _with_limits(run, needed=target == own)
 
 
-def _run_marked(calc, kwargs, name):
-    """Best value of the input marked with x."""
+def _run_marked(calc, kwargs, name, texts, fluids):
+    """Best value of the input marked with x, for one fluid or for each one of a list."""
     pick = _ask_goal([MAXIMIZE, MINIMIZE])
     outputs = [k for k in optimize.cycle_outputs(calc, _given(kwargs)) if k != name]
     target = select(pick, [(k, k) for k in outputs] + [(name, "the input itself; needs a limit")],
@@ -861,6 +861,13 @@ def _run_marked(calc, kwargs, name):
         lo, hi = _ask_bounds(field, natural)
 
         def run(limits):
+            if fluids:
+                items = compare.prepare(calc, texts, *fluids, limits, name)
+                if (lo, hi) == natural:
+                    return compare.run(calc, items, _compute, target, sense, name)
+                for f in items:
+                    f.kwargs[name] = optimize._range(calc, name, lo, hi)
+                return compare.run(calc, items, _compute, target, sense)
             parsed = [optimize.parse_limit(calc, x) for x in limits]
             full = {**kwargs, name: optimize._range(calc, name, lo, hi)}
             return optimize.Search(calc, full, name, _compute, parsed, auto=(lo, hi) == natural).run(target, sense)
@@ -899,12 +906,24 @@ def _ask_bounds(field, natural):
         console.print("  [red]The min must be below the max.[/red]")
 
 
-def _run_fluids(calc, texts, fluids, swept):
-    """One curve per fluid, or a table of fluids that can be ranked."""
+def _run_fluids(calc, kwargs, texts, fluids, swept):
+    """One curve per fluid, or a table of fluids that can be ranked, each one at its best input if a range is given."""
     def run(limits=(), target=None, sense=None):
         return compare.run(calc, compare.prepare(calc, texts, *fluids, limits), _compute, target, sense)
 
-    pick = SWEEP_ALL if swept else _ask_goal([SWEEP_ALL, MAXIMIZE, MINIMIZE])
+    one = len(swept) == 1
+    if swept and not one:
+        pick = SWEEP_ALL
+    else:
+        pick = _ask_goal(([] if one and kwargs[swept[0]].search else [SWEEP_ALL]) + [MAXIMIZE, MINIMIZE])
+    sense = "max" if pick == MAXIMIZE else "min"
+    if one and pick != SWEEP_ALL:
+        search = optimize.Search(calc, kwargs, swept[0], _compute)
+        with busy("Finding the outputs"):
+            outputs = [k for k in search.outputs() if k != search.key]
+        target = select(pick, [(k, k) for k in outputs] + [(search.key, "the input itself; needs a limit")],
+                        sweep.default_y(outputs))
+        return _with_limits(lambda limits: run(limits, target, sense), needed=target == search.key)
     with busy("Calculating"):
         res = run()
     if pick == SWEEP_ALL:
@@ -912,7 +931,7 @@ def _run_fluids(calc, texts, fluids, swept):
     if not res.plot_y:
         raise ValueError("No numeric result changes with the fluid")
     target = select(pick, [(k, k) for k in res.plot_y], res.y)
-    return _with_limits(lambda limits: run(limits, target, "max" if pick == MAXIMIZE else "min"))
+    return _with_limits(lambda limits: run(limits, target, sense))
 
 
 def _with_limits(run, needed=False):
@@ -1268,8 +1287,6 @@ def run(
             raise ValueError(f"x goes in only one input (got {', '.join(n.rstrip('_') for n in marked)})")
         if marked and not (maximize or minimize):
             raise ValueError(f"{marked[0].rstrip('_')}=x needs --max <output> or --min <output>")
-        if marked and fluids:
-            raise ValueError(f"{marked[0].rstrip('_')}=x takes one fluid at a time, not a list")
         if not fluids:
             kwargs = {f.name: None if f.name in marked else calcs.parse_value(f, texts[f.name]) for f in calc.fields}
         if given:
@@ -1284,8 +1301,8 @@ def run(
                 y = None
         if fluids:
             with busy("Calculating"):
-                res = compare.run(calc, compare.prepare(calc, texts, *fluids, limits), _compute, maximize or minimize,
-                                  "max" if maximize else "min" if minimize else None)
+                res = compare.run(calc, compare.prepare(calc, texts, *fluids, limits, *marked), _compute,
+                                  maximize or minimize, "max" if maximize else "min" if minimize else None, *marked)
         elif maximize or minimize:
             limits = [optimize.parse_limit(calc, item) for item in limits]
             with busy("Calculating"):

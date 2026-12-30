@@ -102,24 +102,24 @@ def find(calc, texts):
     return next(iter(lists.items()), None), warnings
 
 
-def prepare(calc, texts, name, names, limits):
+def prepare(calc, texts, name, names, limits, marked=None):
     """Inputs of each fluid, read again because units per kg depend on it."""
     fluids = []
     for label in names:
-        kwargs = {f.name: parse_value(f, label if f.name == name else texts[f.name]) for f in calc.fields}
+        kwargs = {f.name: None if f.name == marked else parse_value(f, label if f.name == name else texts[f.name])
+                  for f in calc.fields}
         fluids.append(Fluid(label, kwargs, [optimize.parse_limit(calc, x) for x in limits], units._MOLAR_MASS[0]))
     return fluids
 
 
 # Running
 
-def run(calc, fluids, compute, target=None, sense=None):
+def run(calc, fluids, compute, target=None, sense=None, marked=None):
+    if sense and (found := _search(calc, fluids, compute, target, sense, marked)):
+        return _table(calc, fluids, *found, target, sense)
     swept = sweep.find(fluids[0].kwargs)
-    if swept and sense:
-        raise ValueError("--max/--min with a list of fluids ranks them at fixed inputs; "
-                         "remove the range, or remove --max/--min to get one curve per fluid")
     if swept and fluids[0].limits:
-        raise ValueError("limits work with a list of fluids only at fixed inputs; remove the range")
+        raise ValueError("limits need --max <output> or --min <output>")
     if len(swept) > 1:
         raise ValueError("With a list of fluids, sweep only one input")
     _check_data(calc, fluids[0], sense)
@@ -129,25 +129,52 @@ def run(calc, fluids, compute, target=None, sense=None):
         set_molar_mass(fluid.molar_mass)
         return compute(calc, {**fluid.kwargs, **changes})
 
-    return _curves(calc, fluids, swept[0], one) if swept else _table(calc, fluids, one, target, sense)
+    if swept:
+        return _curves(calc, fluids, swept[0], one)
+    results, errors = {}, {}
+    for f in fluids:
+        try:
+            res = one(f)
+            if sense:
+                optimize.check_power(calc, res.data)
+            results[f.label] = res
+        except Exception as exc:
+            errors[f.label] = str(exc)
+    return _table(calc, fluids, results, errors, {}, target, sense)
+
+
+def _search(calc, fluids, compute, target, sense, marked):
+    """(results, errors, searches) with each fluid at its own optimum; None when all inputs are fixed."""
+    results, errors, searches, fixed = {}, {}, {}, 0
+    for f in fluids:
+        set_prefix(None)
+        set_molar_mass(f.molar_mass)
+        try:
+            search = optimize.prepare(calc, f.kwargs, f.limits, compute, marked)
+            results[f.label] = search.run(target, sense)
+            searches[f.label] = search
+        except Exception as exc:
+            fixed += isinstance(exc, optimize.NoSearch)
+            errors[f.label] = str(exc)
+    return None if fixed == len(fluids) else (results, errors, searches)
 
 
 def _check_data(calc, fluid, sense):
-    """Say which value is missing; the search of a left out input takes one fluid."""
+    """Say which value is missing, or how to search it."""
     missing = optimize.missing_data(calc, fluid.kwargs)
     if not missing:
         return
     opens, text = missing
     if sense and len(opens) == 1:
-        text += (f" With a list of fluids, --max/--min compare them at the same {opens[0]} and do not search for it: "
-                 f"give {opens[0]}=value, or use one fluid to find its best {opens[0]}.")
+        text += (f" To find the best {opens[0]} of each fluid, use {opens[0]}=x with both limits "
+                 f"({opens[0]}=g=value {opens[0]}=l=value).")
     raise ValueError(text)
 
 
 def _curves(calc, fluids, name, one):
     sw, key = fluids[0].kwargs[name], name.rstrip("_")
     if sw.search:
-        raise ValueError(f"{key}: with a list of fluids use start:step:stop or a list of values, not a:b")
+        raise ValueError(f"{key}: a:b is a search range; add --max <output> or --min <output>, or use start:step:stop")
     if len(sw.values) * len(fluids) > MAX_POINTS:
         raise ValueError(f"{len(sw.values)} values × {len(fluids)} fluids; the limit is {MAX_POINTS} points in total")
     labels = [f.label for f in fluids]
@@ -172,23 +199,21 @@ def _tidy(res, fluids):
                  else (ns[0] or "") + rest for rest, ns in groups.items()]
 
 
-def _table(calc, fluids, one, target, sense):
-    flats, results, errors, breaks = {}, {}, {}, {}
-    for f in fluids:
-        try:
-            res = one(f)
-            if sense:
-                optimize.check_power(calc, res.data)
-            results[f.label], flats[f.label] = res, sweep.flatten(res)
-        except Exception as exc:
-            errors[f.label] = str(exc)
+def _table(calc, fluids, results, errors, searches, target, sense):
+    """One row per fluid; with searches, each one at its own optimum."""
+    flats, breaks = {n: sweep.flatten(r) for n, r in results.items()}, {}
     set_prefix(None)
     if not flats:
         label, error = next(iter(errors.items()))
+        if len(set(errors.values())) == 1:
+            raise ValueError(error)
         raise ValueError(f"Every fluid failed. {label}: {error}")
     for f in fluids:
         if f.label in flats:
-            breaks[f.label] = _broken(calc, f, results[f.label].data, flats[f.label])
+            breaks[f.label] = [] if searches else _broken(calc, f, results[f.label].data, flats[f.label])
+    best = next(iter(searches.values()), None)
+    if best:
+        _put_optimum(flats, searches, best.key)
 
     ok = list(flats.values())
     const, vary = sweep._split_keys(ok, ok, []) if len(ok) > 1 else ([], list(ok[0]))
@@ -196,7 +221,11 @@ def _table(calc, fluids, one, target, sense):
     if same:
         const, vary = [k for k in const if ok[0][k][2]], [k for k in const if not ok[0][k][2]]
     numeric = [k for k in vary if any(sweep._is_number(p[k][0]) for p in ok if k in p)]
-    key = _pick(calc, fluids[0], target, numeric) if target else None
+    key = best.target if best else _pick(calc, fluids[0], target, numeric) if target else None
+    if best:
+        lead = list(dict.fromkeys((key, best.key)))
+        const = [k for k in const if k not in lead]
+        vary = lead + [k for k in vary if k not in lead]
     order = list(flats)
     if key:
         sign = -1 if sense == "max" else 1
@@ -211,25 +240,35 @@ def _table(calc, fluids, one, target, sense):
         text, unit, given = ok[0][k]
         rows.append((k, f"{text} {unit}".strip(), given))
     shown = _columns(calc, fluids[0], key, vary)
+    if best:
+        shown = lead + [k for k in shown if k not in lead]
     limited = bool(fluids[0].limits)
+    last = {n: ", ".join(map(str, searches[n].active if best else breaks[n])) for n in flats}
+    head = "Limited by" if best else "Limit broken"
     headers = ["Fluid"] + [f"{k}\n{sweep._unit(ok, k)}" if sweep._unit(ok, k) else k for k in shown]
     table = []
     for n in order + list(errors):
         p = flats.get(n, {})
         cells = [(n, True)] + [(p[k][0], p[k][2]) if k in p else (sweep.MISSING, False) for k in shown]
         if limited:
-            cells.append((", ".join(map(str, breaks[n])) or "ok" if n in breaks else sweep.MISSING, False))
+            cells.append((last.get(n) or ("ok" if n in flats and not best else sweep.MISSING), False))
         table.append(cells)
-    res.tables.append(("Fluids", headers + (["Limit broken"] if limited else []), table))
+    res.tables.append(("Fluids", headers + ([head] if limited else []), table))
 
     heads = ["fluid"] + [sweep._csv_head(k, sweep._unit(ok, k)) for k in vary]
-    res.export = (heads + (["limit broken"] if limited else []),
+    res.export = (heads + ([head.lower()] if limited else []),
                   [[n] + [flats[n][k][0] if k in flats[n] else "" for k in vary]
-                   + (["; ".join(map(str, breaks[n]))] if limited else []) for n in order])
+                   + ([last[n]] if limited else []) for n in order])
     if key:
         _rank_notes(res, order, flats, breaks, value, key, sense, sign)
-    res.notes += list(dict.fromkeys(n for r in results.values() for n in r.notes))
+    if best and not best.own:
+        x, unit, _ = flats[order[0]][best.key]
+        res.summary += f", at {best.key} = {x} {unit}".rstrip()
+    own = {n: s.notes for n, s in searches.items()}
+    res.notes += list(dict.fromkeys(t for n, r in results.items() for t in r.notes if t not in own.get(n, ())))
     _tidy(res, fluids)
+    for note in dict.fromkeys(t for ts in own.values() for t in ts):
+        res.notes.append(f"{', '.join(n for n, ts in own.items() if note in ts)}: {note}")
     if same:
         res.notes.append("These fluids give the same results here.")
     res.notes += [f"Failed: {n}: {e}" for n, e in errors.items()]
@@ -237,7 +276,20 @@ def _table(calc, fluids, one, target, sense):
     if numeric:
         res.y = key or sweep.default_y([k for k in shown if k in numeric] or numeric)
         res.plot = lambda: _bars(res, order, flats, breaks)
+    if best and not best.own:
+        res.y = key
+        res.plot_name = f"{calc.id}_fluids_{sense}_{best.key}"
+        res.plot = lambda: _optima(res, [(n, searches[n]) for n in order], flats[order[0]][key][1])
     return res
+
+
+def _put_optimum(flats, searches, key):
+    """Add the searched input to the results, once."""
+    names, unit = list(flats), next(iter(searches.values())).sw.unit
+    texts = [searches[n]._x_text(searches[n].best[0]) for n in names]
+    copies = [k for k in flats[names[0]] if sweep._copies_x(list(flats.values()), texts, unit, k)]
+    for n, text in zip(names, texts):
+        flats[n] = {key: (text, unit, False)} | {k: c for k, c in flats[n].items() if k != key and k not in copies}
 
 
 def _rank_notes(res, order, flats, breaks, value, key, sense, sign):
@@ -286,6 +338,30 @@ def _columns(calc, fluid, key, vary):
 
 
 # Plot
+
+def _optima(res, searches, unit):
+    """One curve per fluid with a dot at its optimum."""
+    import matplotlib.pyplot as plt
+    scale = 1000 if unit in units._UNKILO else 1
+    fig, ax = plt.subplots()
+    outside, shown = [], []
+    for name, s in searches:
+        points = [(float(s._x_text(x)), y / scale, ok) for x, y, ok in s.curve]
+        line, = ax.plot([p[0] for p in points], [p[1] for p in points], label=name)
+        ax.plot([float(s._x_text(s.best[0]))], [s.best[1] / scale], marker="o", markersize=9, linestyle="none",
+                color=line.get_color(), zorder=5, label=f"{name}, optimum")
+        shown.append(line)
+        outside += [p[:2] for p in points if not p[2]]
+    if outside:
+        shown += ax.plot(*zip(*outside), marker="x", linestyle="none", color="gray", label="outside the limits")
+    s = searches[0][1]
+    ax.set_xlabel(f"{s.key} ({s.sw.unit})" if s.sw.unit else s.key)
+    ax.set_ylabel(f"{res.y} ({unit})" if unit else res.y)
+    ax.set_title(res.title)
+    ax.legend(handles=shown)
+    fig.tight_layout()
+    return fig
+
 
 def _bars(res, order, flats, breaks):
     """One bar per fluid; the ones that break a limit in gray."""

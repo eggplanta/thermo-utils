@@ -168,6 +168,10 @@ AUTO = {"rankine-reheat": ("P4", "P1", "P3"), "rankine-regen": ("P2", "P1", "P5"
         "brayton": ("rp", 1.01, 200.0), "brayton-regen": ("rp", 1.01, 200.0)}
 
 
+class NoSearch(ValueError):
+    """No input is open to a search."""
+
+
 def prepare(calc, kwargs, limits, compute, marked=None):
     """Search over the input marked with x, the range given, the limits of one input or the natural range."""
     names = sweep.find(kwargs)
@@ -184,7 +188,7 @@ def prepare(calc, kwargs, limits, compute, marked=None):
         name, lo, hi = auto
         return Search(calc, {**kwargs, name: _range(calc, name, lo, hi)}, name, compute, limits, auto=True)
     both = [n for n in dict.fromkeys(lim.field for lim in limits if lim.field)
-            if kwargs.get(n) is None and {lim.op for lim in limits if lim.field == n} == {"l", "g"}]
+            if _open(calc, kwargs, n) and {lim.op for lim in limits if lim.field == n} == {"l", "g"}]
     if len(both) == 1:
         name = both[0]
         lo = max(lim.value for lim in limits if lim.field == name and lim.op == "g")
@@ -195,8 +199,17 @@ def prepare(calc, kwargs, limits, compute, marked=None):
     if both:
         raise ValueError(f"{', '.join(n.rstrip('_') for n in both)} have two limits each; "
                          "write the one to search as a range a:b")
-    raise ValueError("--max/--min need one input to search: a range (P3=1:15MPa) or both limits "
+    raise NoSearch("--max/--min need one input to search: a range (P3=1:15MPa) or both limits "
                      "(P3=g=1MPa P3=l=15MPa)")
+
+
+def _open(calc, kwargs, name):
+    """An input left out that the other values do not fix."""
+    if kwargs.get(name) is not None:
+        return False
+    if calc.id not in cycles.MODELS or missing_data(calc, kwargs):
+        return True
+    return any(v.key == name and v.default is not cycles.REQUIRED for v in cycles.MODELS[calc.id].primaries)
 
 
 def _prepare_marked(calc, kwargs, limits, compute, name):
@@ -453,10 +466,16 @@ class Search:
             self._check_limits(self.grid())
             best = self._best(key, sign)
             active = [lim for lim in self.limits if abs(self.excess(best[0], lim)) <= ACTIVE_TOL]
-            curve = sorted((t, self.value(t, key), self.allowed(t)) for t in self.data if self.value(t, key) is not None)
+            self.target, self.best, self.active, self.own = key, best, active, own
+            self.curve = curve = sorted((t, self.value(t, key), self.allowed(t)) for t in self.data if self.value(t, key) is not None)
         set_prefix(None)
-        res = self.compute(self.calc, {**self.kwargs, self.name: best[0]})
-        if self.solved and not _same(self.data[best[0]], res.data):
+        try:
+            res = self.compute(self.calc, {**self.kwargs, self.name: best[0]})
+        except ValueError:
+            if not self.solved:
+                raise
+            res = None
+        if self.solved and not (res and _same(self.data[best[0]], res.data)):
             self.cache, self.data, self.solved = {}, {}, None
             return self.run(target, sense)
         flat = sweep.flatten(res)
@@ -466,7 +485,8 @@ class Search:
             f"{SENSES[sense]} {key} = {text} {unit}".rstrip() + f" at {self.key} = {x_text}"
         if active:
             res.summary += f", limited by {' and '.join(map(str, active))}"
-        res.notes += self._notes(best, [y for _, y, ok in curve if ok], active, key, sense)
+        self.notes = self._notes(best, [y for _, y, ok in curve if ok], active, key, sense)
+        res.notes += self.notes
         res.plot_name = f"{self.calc.id}_{sense}_{self.key}"
         if not own:
             res.plot = lambda: _figure(self, curve, best, key, unit, sense, res.title)
