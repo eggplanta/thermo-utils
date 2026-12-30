@@ -146,6 +146,22 @@ class Fluid:
         self.AS.update(self.CP.PQ_INPUTS, p, q)
         return self._out()
 
+    def vapor_h(self, p, t):
+        """Enthalpy at p and t, or of the saturated vapor when one is unknown."""
+        if p and t:
+            try:
+                return self.state_pt(p, t)["h"]
+            except ValueError:
+                pass
+        return self.sat(min(p or 0.5 * self.Pc, 0.9 * self.Pc), 1)["h"]
+
+    def h_range(self):
+        """Lowest liquid and highest gas enthalpy of the EOS."""
+        t = max(self.AS.Ttriple(), self.AS.Tmin()) + 0.01
+        self.AS.update(self.CP.QT_INPUTS, 0, t)
+        lo = self.AS.hmass()
+        return lo, self.state_pt(1e5, self.AS.Tmax())["h"]
+
     def quality(self, p, h):
         if p >= self.Pc:
             return float("nan")
@@ -1093,6 +1109,51 @@ def _is_log(v):
     return v.lo > 0 and v.kind != E and not (v.kind == D and v.hi <= 1)
 
 
+# Turbine inlets: enthalpy solved for and its pressure
+TURBINE_IN = {"rankine": {"h3": "P3"}, "rankine-reheat": {"h3": "P3", "h5": "P4"}, "rankine-regen": {"h5": "P5"}}
+
+
+def _fit_to_fluid(model, fluid, unknown, known):
+    """Guess and bounds of the turbine inlet enthalpies for this fluid; the ones in the model are for water."""
+    inlets = TURBINE_IN.get(model.id, {})
+    if not inlets or fluid.sub.coolprop == "Water":
+        return unknown
+    lo, hi = fluid.h_range()
+    out = []
+    for v in unknown:
+        if v.key in inlets:
+            p, t = known.get(inlets[v.key]), known.get("T" + v.key[1:])
+            v = replace(v, guess=fluid.vapor_h(p, t), lo=lo, hi=hi)
+        out.append(v)
+    return out
+
+
+def _liquid_inlet(fluid, i, t, p):
+    boiling = fluid.sat(p, 1)["T"]
+    t, boiling = (f"{from_si(x, display.unit_for(T), T):.4g} {_unit(T)}" for x in (t, boiling))
+    return ValueError(f"T{i} = {t} is below the boiling point at P{i} ({boiling}): the turbine would receive liquid")
+
+
+def _check_inlets(model, fluid, given):
+    """Stop at a typed T and P that mean liquid."""
+    for h, p_key in TURBINE_IN.get(model.id, {}).items():
+        t, p = given.get("T" + h[1:]), given.get(p_key)
+        if t and p and p < fluid.Pc and t < fluid.sat(p, 1)["T"] * (1 - 1e-7):
+            raise _liquid_inlet(fluid, h[1:], t, p)
+
+
+def _with_vapor(model, fluid, sols):
+    """Solutions with vapor at the turbine inlets; an error when there are none."""
+    def liquid(out):
+        return next((h[1:] for h in TURBINE_IN.get(model.id, {}) if out.get("x" + h[1:], 1.0) < -1e-6), None)
+
+    good = [out for out in sols if not liquid(out)]
+    if not good:
+        i = liquid(sols[0])
+        raise _liquid_inlet(fluid, i, sols[0][f"T{i}"], sols[0][f"P{i}"])
+    return good
+
+
 def _roots(model, fluid, base, unknown, eqs, kinds):
     def params(x):
         p = dict(base)
@@ -1112,6 +1173,7 @@ def _roots(model, fluid, base, unknown, eqs, kinds):
     if not unknown:
         r = resid([])
         return [model.evaluate(fluid, base) | {"_params": dict(base)}] if np.all(np.abs(r) < 1e-6) else []
+    unknown = _fit_to_fluid(model, fluid, unknown, base | eqs)
     tr = [(lambda z: math.log(z)) if _is_log(v) else (lambda z: z) for v in unknown]
     lo = [f(v.lo) for f, v in zip(tr, unknown)]
     hi = [f(v.hi) for f, v in zip(tr, unknown)]
@@ -1167,7 +1229,9 @@ def run(model_id, sub, k=None, cp=None, steps=False, **given):
     if unknown:
         raise ValueError(f"Unknown inputs for {model_id}: {', '.join(sorted(unknown))}")
     with log.muted():
+        _check_inlets(model, fluid, given)
         sols, assumed = solve(model, fluid, given)
+        sols = _with_vapor(model, fluid, sols)
     params, solved = sols[0].get("_params"), sols[0].get("_x", [])
     sols = [{k: v for k, v in s_.items() if not k.startswith("_")} for s_ in sols]
     _explain_solve(model, given, assumed, solved, sols)
