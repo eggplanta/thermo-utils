@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from thermo_utils import optimize, substances, sweep, units
-from thermo_utils.calcs import CYCLES, SUBSTANCE, Sweep, parse_value
+from thermo_utils.calcs import SUBSTANCE, Sweep, parse_value
 from thermo_utils.plots import ACCENT, DIM
 from thermo_utils.result import Result
 from thermo_utils.units import set_molar_mass, set_prefix
@@ -11,19 +11,7 @@ from thermo_utils.units import set_molar_mass, set_prefix
 MAX_FLUIDS = 8
 MAX_POINTS = 200
 SKIP = ("info",)
-
-# Columns of the terminal table; the CSV has every result
-_POWER = ("eta", "w_net", "q_in", "q_out", "bwr", "mep")
-COLUMNS = {
-    "refrigeration": ("COP", "P1", "P2", "T2", "w_c", "q_L", "q_vol", "Qdot_L", "Wdot"),
-    "rankine": (*_POWER, "P1", "P3", "T3", "x4"),
-    "rankine-reheat": (*_POWER, "P1", "P3", "P4", "x6"),
-    "rankine-regen": (*_POWER, "P1", "P2", "P5", "y", "x7"),
-    "otto": (*_POWER, "r", "T2", "P3", "T4"),
-    "diesel": (*_POWER, "r", "rc", "T2", "P3", "T4"),
-    "brayton": (*_POWER, "rp", "T2", "T4"),
-    "brayton-regen": (*_POWER, "rp", "T2", "T5"),
-}
+MORE = "Main results only; the CSV has all of them."
 
 
 @dataclass
@@ -236,7 +224,8 @@ def _table(calc, fluids, results, errors, searches, target, sense):
     res = Result(f"{calc.title} — comparison of fluids", sections_first=True, plot_name=f"{calc.id}_fluids",
                  model=first.model, equations=first.equations)
     rows = res.section("Constant")
-    for k in const:
+    hidden = sweep.extra(calc, ok[0], const)
+    for k in [k for k in const if k not in hidden]:
         text, unit, given = ok[0][k]
         rows.append((k, f"{text} {unit}".strip(), given))
     shown = _columns(calc, fluids[0], key, vary)
@@ -255,10 +244,12 @@ def _table(calc, fluids, results, errors, searches, target, sense):
         table.append(cells)
     res.tables.append(("Fluids", headers + ([head] if limited else []), table))
 
-    heads = ["fluid"] + [sweep._csv_head(k, sweep._unit(ok, k)) for k in vary]
+    listed = vary + hidden
+    heads = ["fluid"] + [sweep._csv_head(k, sweep._unit(ok, k)) for k in listed]
     res.export = (heads + ([head.lower()] if limited else []),
-                  [[n] + [flats[n][k][0] if k in flats[n] else "" for k in vary]
+                  [[n] + [flats[n][k][0] if k in flats[n] else "" for k in listed]
                    + ([last[n]] if limited else []) for n in order])
+    res.data["prefix_texts"] = [f"{p[k][0]} {p[k][1]}" for p in ok for k in listed if k in p and k not in shown]
     if key:
         _rank_notes(res, order, flats, breaks, value, key, sense, sign)
     if best and not best.own:
@@ -269,6 +260,10 @@ def _table(calc, fluids, results, errors, searches, target, sense):
     _tidy(res, fluids)
     for note in dict.fromkeys(t for ts in own.values() for t in ts):
         res.notes.append(f"{', '.join(n for n, ts in own.items() if note in ts)}: {note}")
+    if len(shown) < len(listed):
+        res.notes.append(MORE)
+    if key and not breaks[order[0]]:
+        res.best = order[0]
     if same:
         res.notes.append("These fluids give the same results here.")
     res.notes += [f"Failed: {n}: {e}" for n, e in errors.items()]
@@ -328,12 +323,9 @@ def _pick(calc, fluid, text, names):
 
 
 def _columns(calc, fluid, key, vary):
-    if calc.group != CYCLES or calc.id not in COLUMNS:
-        return ([key] if key else []) + [k for k in vary if k != key]
-    want = [key] if key else []
-    for text in (*COLUMNS[calc.id], *(lim.key for lim in fluid.limits)):
-        labels = optimize.labels_of(calc, fluid.kwargs, text)
-        want += [k for k in vary if sweep.normalize(k) == sweep.normalize(text) or k in labels]
+    want = ([key] if key else []) + sweep.main(calc, vary)
+    for lim in fluid.limits:
+        want += optimize.names_like(calc, fluid.kwargs, lim.key, vary)[:1]
     return list(dict.fromkeys(want))
 
 

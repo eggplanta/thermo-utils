@@ -25,7 +25,7 @@ _OPS = {"=l=": "l", "<=": "l", "≤": "l", "=g=": "g", ">=": "g", "≥": "g"}
 SIGNS = {"l": "≤", "g": "≥"}
 ACTIVE_TOL = 1e-5
 SLACK = 1e-7
-ALIASES = {"device": {"t2": "t(actual", "p2": "p(actual"}, "saturation": {"t": "tsat", "p": "psat"}}
+ALIASES = {"saturation": {"t": "tsat", "p": "psat"}}
 
 
 @dataclass
@@ -131,12 +131,11 @@ def names_like(calc, kwargs, text, names):
     labels = labels_of(calc, kwargs, text)
     want = sweep.normalize(text)
     want = ALIASES.get(calc.id, {}).get(want, want)
-    if kwargs.get("kind") == "valve":
-        want = want.replace("(actual", "(outlet")
     return [n for n in names if sweep.normalize(n) == want] or \
            [n for n in names if n in labels] or \
            [n for n in names if _plain(n) == _plain(want)] or \
-           [n for n in names if sweep.normalize(n).startswith(want)]
+           [n for n in names if sweep.normalize(n).startswith(want)] or \
+           [n for n in names if sweep.normalize(n).replace("\u0307", "") == want]
 
 
 def limit_excess(calc, kwargs, data, flat, lim):

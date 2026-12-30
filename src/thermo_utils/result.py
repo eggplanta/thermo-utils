@@ -10,6 +10,8 @@ class Result:
     sections: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    hidden: list = field(default_factory=list)
+    best: str | None = None
     plot: Callable | None = None
     plot_name: str = "plot"
     data: dict = field(default_factory=dict)

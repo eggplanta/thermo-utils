@@ -15,6 +15,39 @@ _PREFERRED_Y = ("eta", "cop")
 _AT = re.compile(r" at ([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?) ?([^\s,)]+)")
 
 
+# Main results shown in the terminal
+_POWER = ("eta", "w_net", "q_in", "q_out", "bwr", "mep")
+MAIN = {
+    "refrigeration": ("COP", "P1", "P2", "T2", "w_c", "q_L", "q_vol", "Q̇_L", "Ẇ"),
+    "rankine": (*_POWER, "P1", "P3", "T3", "x4"),
+    "rankine-reheat": (*_POWER, "P1", "P3", "P4", "x6"),
+    "rankine-regen": (*_POWER, "P1", "P2", "P5", "y", "x7"),
+    "otto": (*_POWER, "r", "T2", "P3", "T4"),
+    "diesel": (*_POWER, "r", "rc", "T2", "P3", "T4"),
+    "brayton": (*_POWER, "rp", "T2", "T4"),
+    "brayton-regen": (*_POWER, "rp", "T2", "T5"),
+    "device": ("T1", "P1", "P2", "Phase 2", "T2", "T2s", "V2", "Ws", "W", "W per kg", "ΔT", "ΔS", "Power"),
+    "heat-exchanger": ("Th1", "Th2", "Tc1", "Tc2", "Q̇", "ε", "NTU", "LMTD", "ΔTmin", "ṁh", "ṁc", "UA", "U", "A", "Ṡgen"),
+    "state": ("T", "P", "Phase", "V", "Z", "H", "S", "Cp", "Cv", "φ", "Density"),
+    "pvt": ("T", "P", "Phase", "V", "Z", "Molar mass", "Density"),
+    "delta": ("T1", "P1", "Phase 1", "T2", "P2", "Phase 2", "V1", "V2", "ΔH", "ΔS", "ΔU", "ΔG"),
+    "saturation": ("Tsat", "Psat", "ΔHvap", "ΔSvap", "V liq", "V vap"),
+}
+
+
+def main(calc, names):
+    """Main results among the names, in display order; all of them when the calculation has no list."""
+    if calc.id not in MAIN:
+        return list(names)
+    return [k for want in MAIN[calc.id] for k in names if normalize(k) == normalize(want)]
+
+
+def extra(calc, point, names):
+    """Results left out of the terminal: not given and not a main one."""
+    keep = main(calc, names)
+    return [k for k in names if k not in keep and not point[k][2]]
+
+
 def find(kwargs):
     names = [k for k, v in kwargs.items() if isinstance(v, Sweep)]
     if len(names) > 2:
@@ -44,6 +77,7 @@ def run(calc, kwargs, names, compute):
         raise ValueError(f"Every point failed. {errors[0]}")
     const, vary = _split_keys(points, ok, [key])
     vary = [k for k in vary if not _copies_x(points, sw.labels, sw.unit, k)]
+    vary = list(dict.fromkeys(main(calc, vary) + vary))
     res = Result(f"{calc.title} — sweep of {key}", sections_first=True, plot_name=f"{calc.id}_sweep_{key}",
                  model=results[0].model, equations=results[0].equations)
     rows = res.section("Constant")
@@ -65,6 +99,9 @@ def run(calc, kwargs, names, compute):
     res.notes = list(dict.fromkeys(n for r in results for n in r.notes)) + [f"Failed: {e}" for e in errors]
     if not vary:
         res.notes.append(f"No result changes with {key} in this range.")
+    elif main(calc, vary):
+        res.hidden = extra(calc, ok[0], [k for k in const + vary if k in ok[0]])
+        res.y = default_y([k for k in main(calc, vary) if k in res.plot_y] or res.plot_y)
     return res
 
 
@@ -200,7 +237,10 @@ def flatten(res):
     out = {}
 
     def put(key, value, heading=""):
-        if key in out and heading:
+        state = next((n for start, n in STATES.items() if heading.startswith(start)), None)
+        if state and (key == "Phase" or len(key) == 1):
+            key = _state_name(key, state)
+        elif key in out and heading:
             key = f"{key} ({heading})"
         out.setdefault(key, value)
 
@@ -208,7 +248,7 @@ def flatten(res):
         for state, rows in (("1", res.pair[0]), ("2", res.pair[2])):
             for label, text, *given in rows:
                 for q, v, u in _rows(label, text):
-                    put(f"{q} ({state})", (v, u, bool(given and given[0])))
+                    put(_state_name(q, state), (v, u, bool(given and given[0])))
     for heading, headers, rows in res.tables:
         for cells in rows:
             item = cells[0][0].strip()
@@ -248,7 +288,13 @@ def _parts(label, v, u):
     return [(label, text, "")]
 
 
+def _state_name(q, state):
+    return f"Phase {state}" if q == "Phase" else f"{q}{state}"
+
+
 def _item_key(q, item):
+    if item in STREAMS:
+        return _state_name(q, STREAMS[item])
     if item.isalnum() and len(item) <= 3:
         return f"{q}{item}"
     first = item.split()[0] if item else ""
@@ -258,13 +304,53 @@ def _item_key(q, item):
 _NOT_BEFORE = {"in", "of", "at", "for", "to", "ln", "log", "exp"}
 
 
-SYMBOLS = {"COP (refrigerator) = q_L/w_c": "COP", "COP (heat pump) = q_H/w_c": "COP_hp"}
+# Short names of states and labels
+
+STATES = {"Inlet": "1", "Isentropic outlet": "2s", "Actual outlet": "2", "Outlet": "2"}
+STREAMS = {"Hot in": "h1", "Hot out": "h2", "Cold in": "c1", "Cold out": "c2"}
+SYMBOLS = {
+    # Cycles
+    "COP (refrigerator) = q_L/w_c": "COP", "COP (heat pump) = q_H/w_c": "COP_hp",
+    "Carnot COP (T_evap, T_cond)": "COP_Carnot", "Compression work w_c (1→2)": "w_c",
+    "Mean effective pressure MEP": "MEP", "Back work ratio": "bwr", "Net work per cycle": "W_cycle",
+    "Evaporator temperature (saturation)": "T_evap", "Condenser temperature (saturation)": "T_cond",
+    "Compressor isentropic efficiency": "η_c", "Turbine isentropic efficiency": "η_t",
+    "Pump isentropic efficiency": "η_p", "Compression isentropic efficiency": "η_c",
+    "Expansion isentropic efficiency": "η_e", "Engine speed (rpm)": "rpm", "Mass of gas per cycle": "m",
+    "Entropy change s2 − s1": "Δs", "Superheat at the compressor inlet ΔT_sh (K)": "ΔT_sh (K)",
+    "Subcooling at the condenser outlet ΔT_sc (K)": "ΔT_sc (K)",
+    # Devices and heat exchanger
+    "Isentropic work Ws": "Ws", "ΔS (entropy generated)": "ΔS", "Power ṅ·W": "Power",
+    "ΔT1 (ends)": "ΔT1", "ΔT2 (ends)": "ΔT2", "Minimum ΔT (pinch)": "ΔTmin", "UA = Q̇/LMTD": "UA",
+    "Q̇max = Cmin(Th1 − Tc1)": "Q̇max", "NTU = UA/Cmin": "NTU", "Cr = Cmin/Cmax": "Cr",
+    # Properties
+    "H residual (H_R)": "H_R", "S residual (S_R)": "S_R", "G residual (G_R)": "G_R",
+    "-H_R(state 1)": "-H_R1", "+H_R(state 2)": "+H_R2", "-S_R(state 1)": "-S_R1", "+S_R(state 2)": "+S_R2",
+    "ΔH ideal gas": "ΔH_ig", "ΔS ideal gas": "ΔS_ig",
+    "V liquid": "V liq", "V vapor": "V vap", "Z liquid": "Z liq", "Z vapor": "Z vap",
+    "ΔH vaporization": "ΔHvap", "ΔS vaporization": "ΔSvap", "Psat (correlation)": "Psat corr.",
+    "ΔHvap (correlation)": "ΔHvap corr.", "V liquid (correlation)": "V liq corr.",
+    # Heat, surface and solutions
+    "Q = ΔH = ∫Cp dT": "Q", "ΔS = ∫Cp/T dT (constant P)": "ΔS", "Mean Cp for H  <Cp>H": "<Cp>H",
+    "Mean Cp for S  <Cp>S": "<Cp>S", "ΔHvap at Tb (databank)": "ΔHvap at Tb", "ΔH fusion at Tm": "ΔHfus",
+    "ΔH° combustion (water vapor)": "ΔH°c", "Adiabatic flame temperature": "T_ad", "Inlet temperature": "T_in",
+    "Macleod-Sugden (parachor)": "Macleod-Sugden", "Solvent molar volume": "V solvent",
+    "Dilute approximation Π ≈ x RT/V": "Π dilute",
+}
+_PATTERNS = [(re.compile(p), r) for p, r in (
+    (r"([Tx]\d+s) \(isentropic\)", r"\1"), (r"Carnot efficiency \(.+\)", "η_Carnot"),
+    (r"ΔHvap at .+ \(best available\)", "ΔHvap"), (r"ΔHvap at .+, (Riedel|Watson)", r"ΔHvap \1"),
+    (r"Products: (\S+)", r"\1"), (r"[A-Z][a-z]+ (?:[a-z]+ )*(\S{1,2}) = .+", r"\1"),
+)]
 
 
 def short(label):
     """'Net work w_net' -> 'w_net'; other labels stay."""
     if label in SYMBOLS:
         return SYMBOLS[label]
+    for pattern, name in _PATTERNS:
+        if m := pattern.fullmatch(label):
+            return m.expand(name)
     words = label.split()
     if len(words) < 2 or any(c in label for c in "=()") or " at " in label:
         return label
@@ -305,7 +391,9 @@ def default_y(names):
 
 def match_y(res, text):
     want = normalize(text)
-    hits = [n for n in res.plot_y if normalize(n) == want] or [n for n in res.plot_y if normalize(n).startswith(want)]
+    hits = [n for n in res.plot_y if normalize(n) == want] or \
+        [n for n in res.plot_y if normalize(n).startswith(want)] or \
+        [n for n in res.plot_y if normalize(n).replace("\u0307", "") == want]
     if not hits:
         raise ValueError(f"--y '{text}' is not a swept output. Options: {', '.join(res.plot_y)}")
     return hits[0]

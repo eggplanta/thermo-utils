@@ -127,24 +127,31 @@ def show_pair(pair):
 _LEAD = ("State", "Process", "")
 
 
-def _grid(headers, rows, cols):
+def _grid(headers, rows, cols, best=None):
     table = Table(box=None, padding=(0, 1), header_style="bold")
     for i in cols:
         table.add_column(headers[i], justify="left" if headers[i] in _LEAD else "right")
     for cells in rows:
-        table.add_row(*(Text(cells[i][0], style=ACCENT if cells[i][1] else None) for i in cols))
+        table.add_row(*(Text(cells[i][0], style=ACCENT if cells[i][1] else None) for i in cols),
+                      style="bold" if best and cells[0][0] == best else None)
     return table
 
 
-def show_table(heading, headers, rows):
+def _main_only(res, headers, rows):
+    """Table without the hidden results; the chosen output always stays."""
+    keep = [i for i, h in enumerate(headers) if h.partition("\n")[0] not in res.hidden or h.partition("\n")[0] == res.y]
+    return [headers[i] for i in keep], [[cells[i] for i in keep] for cells in rows]
+
+
+def show_table(heading, headers, rows, best=None):
     """Split the columns over stacked tables when they do not fit."""
     lead = [i for i, h in enumerate(headers) if h in _LEAD] or [0]
     rest = [i for i in range(len(headers)) if i not in lead]
-    grids = [_grid(headers, rows, lead)]
+    grids = [_grid(headers, rows, lead, best)]
     for parts in range(1, len(rest) + 1):
         size = -(-len(rest) // parts)
         chunks = [rest[i:i + size] for i in range(0, len(rest), size)]
-        grids = [_grid(headers, rows, lead + c) for c in chunks]
+        grids = [_grid(headers, rows, lead + c, best) for c in chunks]
         if all(console.measure(g).minimum + 4 <= console.width for g in grids):
             break
     for k, g in enumerate(grids, 1):
@@ -158,6 +165,8 @@ def show_result(res, calc=None):
     harmonize(res)
     if calc is not None and not display.hide_equations:
         show_equations(equations.for_calc(calc.id, res.model) + res.equations)
+    if res.hidden:
+        res.notes.append(compare.MORE)
     if res.summary:
         console.print(f"[b {ACCENT}]{escape(res.summary)}[/]")
     if res.pair:
@@ -165,7 +174,7 @@ def show_result(res, calc=None):
     if res.sections_first:
         _show_sections(res)
     for heading, headers, rows in res.tables:
-        show_table(heading, headers, rows)
+        show_table(heading, *_main_only(res, headers, rows), res.best)
     if not res.sections_first:
         _show_sections(res)
     if res.diagram:
@@ -178,6 +187,7 @@ def show_result(res, calc=None):
 
 def _show_sections(res):
     for heading, rows in res.sections:
+        rows = [r for r in rows if r[0] not in res.hidden]
         if not rows:
             continue
         table = Table(show_header=False, box=None, padding=(0, 2))
