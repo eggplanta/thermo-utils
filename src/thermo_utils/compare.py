@@ -49,13 +49,12 @@ def _found(text):
 
 
 def split_fluids(text):
-    """'R134a,R290' or 'R134a;R290' -> names; a comma inside a name ('1,2-dichloroethane') is kept."""
+    """'R134a,R290' or 'R134a;R290' -> (names, unknown); a comma inside a name ('1,2-dichloroethane') is kept."""
     if ";" in text:
-        return [t.strip() for t in text.split(";") if t.strip()]
-    parts = [t.strip() for t in text.split(",")]
-    if len(parts) == 1:
-        return parts
-    names, start = [], 0
+        parts = [t.strip() for t in text.split(";") if t.strip()]
+        return [t for t in parts if _found(t)], [t for t in parts if not _found(t)]
+    parts = [t.strip() for t in text.split(",") if t.strip()]
+    names, unknown, start = [], [], 0
     while start < len(parts):
         for end in range(start + 1, len(parts) + 1):
             name = ",".join(parts[start:end])
@@ -65,37 +64,42 @@ def split_fluids(text):
                 break
         else:
             if _found(text):
-                return [text]
-            raise ValueError(f"Substance '{','.join(parts[start:])}' not found. "
-                             "Try the English name or the CAS number.")
-    return names
+                return [text], []
+            unknown.append(parts[start])
+            start += 1
+    return names, unknown
 
 
 def names_in(calc, text):
-    """Fluids typed in one input, checked."""
-    names = split_fluids(text)
+    """(fluids, unknown) typed in one input, checked."""
+    names, unknown = split_fluids(text)
+    if unknown and not names:
+        raise ValueError(f"Not found in the database: {', '.join(unknown)}. Try the English name or the CAS number.")
     if len(names) > 1 and calc.id in SKIP:
         raise ValueError(f"{calc.id} takes one substance at a time")
     if len({n.lower() for n in names}) < len(names):
         raise ValueError("The same fluid appears twice in the list")
     if len(names) > MAX_FLUIDS:
         raise ValueError(f"{len(names)} fluids; the limit is {MAX_FLUIDS}")
-    return names
+    return names, unknown
 
 
 def find(calc, texts):
-    """(field name, fluids) of the input with a list of fluids, or None."""
-    lists = {}
+    """(field name, fluids) of the input with a list of fluids, or None, and a warning per unknown fluid.
+
+    A list left with one fluid becomes a single fluid in texts."""
+    lists, warnings = {}, []
     for f in calc.fields:
         if f.type == SUBSTANCE and any(c in texts[f.name] for c in ",;"):
-            names = names_in(calc, texts[f.name])
+            names, unknown = names_in(calc, texts[f.name])
+            warnings += [f'Fluid "{n}" was not found in the database and was ignored.' for n in unknown]
             if len(names) > 1:
                 lists[f.name] = names
-    if not lists:
-        return None
+            else:
+                texts[f.name] = "".join(names)
     if len(lists) > 1:
         raise ValueError(f"Compare fluids in one input at a time (got {', '.join(lists)})")
-    return next(iter(lists.items()))
+    return next(iter(lists.items()), None), warnings
 
 
 def prepare(calc, texts, name, names, limits):
@@ -118,6 +122,7 @@ def run(calc, fluids, compute, target=None, sense=None):
         raise ValueError("limits work with a list of fluids only at fixed inputs; remove the range")
     if len(swept) > 1:
         raise ValueError("With a list of fluids, sweep only one input")
+    _check_data(calc, fluids[0], sense)
 
     def one(fluid, **changes):
         set_prefix(None)
@@ -125,6 +130,18 @@ def run(calc, fluids, compute, target=None, sense=None):
         return compute(calc, {**fluid.kwargs, **changes})
 
     return _curves(calc, fluids, swept[0], one) if swept else _table(calc, fluids, one, target, sense)
+
+
+def _check_data(calc, fluid, sense):
+    """Say which value is missing; the search of a left out input takes one fluid."""
+    missing = optimize.missing_data(calc, fluid.kwargs)
+    if not missing:
+        return
+    opens, text = missing
+    if sense and len(opens) == 1:
+        text += (f" With a list of fluids, --max/--min compare them at the same {opens[0]} and do not search for it: "
+                 f"give {opens[0]}=value, or use one fluid to find its best {opens[0]}.")
+    raise ValueError(text)
 
 
 def _curves(calc, fluids, name, one):
@@ -175,6 +192,9 @@ def _table(calc, fluids, one, target, sense):
 
     ok = list(flats.values())
     const, vary = sweep._split_keys(ok, ok, []) if len(ok) > 1 else ([], list(ok[0]))
+    same = not vary
+    if same:
+        const, vary = [k for k in const if ok[0][k][2]], [k for k in const if not ok[0][k][2]]
     numeric = [k for k in vary if any(sweep._is_number(p[k][0]) for p in ok if k in p)]
     key = _pick(calc, fluids[0], target, numeric) if target else None
     order = list(flats)
@@ -210,6 +230,8 @@ def _table(calc, fluids, one, target, sense):
         _rank_notes(res, order, flats, breaks, value, key, sense, sign)
     res.notes += list(dict.fromkeys(n for r in results.values() for n in r.notes))
     _tidy(res, fluids)
+    if same:
+        res.notes.append("These fluids give the same results here.")
     res.notes += [f"Failed: {n}: {e}" for n, e in errors.items()]
     res.plot_y = numeric
     if numeric:
@@ -258,11 +280,9 @@ def _columns(calc, fluid, key, vary):
         return ([key] if key else []) + [k for k in vary if k != key]
     want = [key] if key else []
     for text in (*COLUMNS[calc.id], *(lim.key for lim in fluid.limits)):
-        want += [k for k in vary if sweep.normalize(k) == sweep.normalize(SHOWN.get(text, text))]
+        labels = optimize.labels_of(calc, fluid.kwargs, text)
+        want += [k for k in vary if sweep.normalize(k) == sweep.normalize(text) or k in labels]
     return list(dict.fromkeys(want))
-
-
-SHOWN = {"Qdot_L": "Q̇_L", "Wdot": "Ẇ"}
 
 
 # Plot

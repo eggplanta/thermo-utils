@@ -2,13 +2,13 @@
 
 import math
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 from thermo_utils import cycles, sweep
 from thermo_utils.calcs import CYCLES, NUMBER, QUANTITY, Sweep, _number
 from thermo_utils.units import (
-    _NUMBER, _UNKILO, DEFAULT_INPUT_UNITS, display, from_si, num, parse_quantity, set_prefix, to_si,
+    _NUMBER, _UNKILO, DEFAULT_INPUT_UNITS, TYPED, display, from_si, num, parse_quantity, set_prefix, to_si,
 )
 
 GRID = 11
@@ -48,13 +48,32 @@ def parse_limit(calc, item):
         return None
     lim = Limit(m.group(1), _OPS[m.group(2).lower()], m.group(3))
     f = next((f for f in calc.fields if f.name.rstrip("_").lower() == lim.key.lower()), None)
+    if not _NUMBER.match(lim.text.replace(",", ".")):
+        raise _invalid(item, f"'{lim.text}' is not a number")
     if f and f.type in (QUANTITY, NUMBER):
         lim.key, lim.field, lim.kind = f.name.rstrip("_"), f.name, f.qkind
-        lim.value = parse_quantity(lim.text, f.qkind) if f.type == QUANTITY else _number(lim.text)
+        try:
+            lim.value = parse_quantity(lim.text, f.qkind) if f.type == QUANTITY else _number(lim.text)
+        except ValueError as exc:
+            raise _invalid(item, exc if f.type == QUANTITY else f"'{lim.text}' is not a number") from None
         unit = _NUMBER.match(lim.text.replace(",", ".")).group(2) if f.type == QUANTITY else ""
         if unit:
             display.adopt(f.qkind, unit, name=f.name)
     return lim
+
+
+def _invalid(item, why):
+    return ValueError(f"{item.strip()} is not a valid limit: {why}")
+
+
+def check_limit(calc, item):
+    """Explain 'x4=g=' or 'x4=e=0.88'; text inputs such as reactions may have two equal signs."""
+    f = next((f for f in calc.fields if f.name.rstrip("_").lower() == item.split("=")[0].strip().lower()), None)
+    if f and f.type not in (QUANTITY, NUMBER):
+        return
+    if m := re.fullmatch(rf"\s*{_KEY}\s*({_OP})\s*", item, re.IGNORECASE):
+        raise _invalid(item, f"the number after {m.group(1)} is missing")
+    raise _invalid(item, "use =g= (at least) or =l= (at most), e.g. x4=g=0.88")
 
 
 def split_limits(text):
@@ -62,7 +81,7 @@ def split_limits(text):
     items = [t.strip(" ,;") for t in _NEXT_LIMIT.split(text) if t.strip(" ,;")]
     for item in items:
         if not LIMIT.fullmatch(item):
-            raise ValueError(f"could not read '{item}'; use key>=value or key<=value (e.g. x4>=0.88, T2<=120C)")
+            raise _invalid(item, "use key>=number or key<=number (e.g. x4>=0.88, T2<=120C)")
     return items
 
 
@@ -100,13 +119,22 @@ def _reads(unit, kind):
         return False
 
 
+def labels_of(calc, kwargs, key):
+    """Names shown for a cycle result key: 'mep' -> 'Mean effective pressure MEP'."""
+    model = cycles.STEPS.get(kwargs.get("kind")) if calc.id == "step" else cycles.MODELS.get(calc.id)
+    return {n for v in (model.outputs if model else ()) if sweep.normalize(v.key) == sweep.normalize(key)
+            for n in (v.label, sweep.short(v.label))}
+
+
 def names_like(calc, kwargs, text, names):
     """Results called like the text: same name first, then the ones starting with it."""
+    labels = labels_of(calc, kwargs, text)
     want = sweep.normalize(text)
     want = ALIASES.get(calc.id, {}).get(want, want)
     if kwargs.get("kind") == "valve":
         want = want.replace("(actual", "(outlet")
     return [n for n in names if sweep.normalize(n) == want] or \
+           [n for n in names if n in labels] or \
            [n for n in names if _plain(n) == _plain(want)] or \
            [n for n in names if sweep.normalize(n).startswith(want)]
 
@@ -140,9 +168,13 @@ AUTO = {"rankine-reheat": ("P4", "P1", "P3"), "rankine-regen": ("P2", "P1", "P5"
         "brayton": ("rp", 1.01, 200.0), "brayton-regen": ("rp", 1.01, 200.0)}
 
 
-def prepare(calc, kwargs, limits, compute):
-    """Search over the range given, the limits of one input or the natural range of the cycle."""
+def prepare(calc, kwargs, limits, compute, marked=None):
+    """Search over the input marked with x, the range given, the limits of one input or the natural range."""
     names = sweep.find(kwargs)
+    if marked:
+        if names:
+            raise ValueError(f"{marked.rstrip('_')}=x is the input to search; give one value in {names[0].rstrip('_')}")
+        return _prepare_marked(calc, kwargs, limits, compute, marked)
     if len(names) > 1:
         raise ValueError("--max/--min search one input; give a range or list in only one")
     if names:
@@ -165,6 +197,37 @@ def prepare(calc, kwargs, limits, compute):
                          "write the one to search as a range a:b")
     raise ValueError("--max/--min need one input to search: a range (P3=1:15MPa) or both limits "
                      "(P3=g=1MPa P3=l=15MPa)")
+
+
+def _prepare_marked(calc, kwargs, limits, compute, name):
+    """Range of the x input: its limits, or the natural range where one is missing."""
+    key = name.rstrip("_")
+    if missing := missing_data(calc, {**kwargs, name: 1.0}):
+        raise ValueError(missing[1])
+    lows = [lim.value for lim in limits if lim.field == name and lim.op == "g"]
+    highs = [lim.value for lim in limits if lim.field == name and lim.op == "l"]
+    natural = None if lows and highs else natural_range(calc, kwargs, name, compute)
+    if not natural and not (lows and highs):
+        raise ValueError(f"{key}=x needs both limits, or it can go to values that make no physical sense: "
+                         f"add {key}=g=value (at least) and {key}=l=value (at most)")
+    lo, hi = max(lows) if lows else natural[0], min(highs) if highs else natural[1]
+    if lo >= hi:
+        raise ValueError(f"{key}: the lower limit must be below the upper limit")
+    return Search(calc, {**kwargs, name: _range(calc, name, lo, hi)}, name, compute, limits,
+                  auto=not lows and not highs)
+
+
+def missing_data(calc, kwargs):
+    """(inputs that could be given, message) when the values do not fix the cycle, or None."""
+    if calc.id not in cycles.MODELS:
+        return None
+    given = {k: v for k, v in kwargs.items() if v is not None and k not in ("sub", "k", "cp")}
+    n = cycles.values_missing(cycles.MODELS[calc.id], given)
+    if n < 1:
+        return None
+    opens = search_over(calc, given)[:n]
+    return opens, f"Not enough data: {n} more value{'s are' if n > 1 else ' is'} needed" + \
+        (f" (e.g. {', '.join(opens)})." if opens else ".")
 
 
 # Inputs that can be searched in each cycle, with the inputs that fix the same thing
@@ -201,7 +264,7 @@ def natural_range(calc, kwargs, name, compute):
 
 def _range(calc, name, lo, hi):
     kind = next(f.qkind for f in calc.fields if f.name == name)
-    return Sweep([lo, hi], [], display.unit_for(kind) if kind else "", kind, True)
+    return Sweep([lo, hi], [], (TYPED.get(name) or display.unit_for(kind)) if kind else "", kind, True)
 
 
 def _auto(calc, kwargs, compute):
@@ -258,13 +321,14 @@ class Search:
         if self.lo > self.hi:
             raise ValueError(f"{self.key}: the limits leave no value to search")
         self.n = FINE_GRID if auto or self.limits else GRID
-        self.cache, self.data = {}, {}
+        self.cache, self.data, self.solved = {}, {}, {}
 
     def flat(self, x):
         if x not in self.cache:
             set_prefix(None)
             try:
-                res = self.compute(self.calc, {**self.kwargs, self.name: x})
+                with nullcontext() if self.solved is None else cycles.searching(self.solved):
+                    res = self.compute(self.calc, {**self.kwargs, self.name: x})
                 check_power(self.calc, res.data)
                 self.data[x] = res.data
                 self.cache[x] = sweep.flatten(res)
@@ -392,6 +456,9 @@ class Search:
             curve = sorted((t, self.value(t, key), self.allowed(t)) for t in self.data if self.value(t, key) is not None)
         set_prefix(None)
         res = self.compute(self.calc, {**self.kwargs, self.name: best[0]})
+        if self.solved and not _same(self.data[best[0]], res.data):
+            self.cache, self.data, self.solved = {}, {}, None
+            return self.run(target, sense)
         flat = sweep.flatten(res)
         text, unit, _ = flat.get(key, (num(best[1]), "", False))
         x_text = f"{self._x_text(best[0])} {self.sw.unit}".rstrip()
@@ -429,7 +496,7 @@ class Search:
     def _notes(self, best, ys, active, key, sense):
         x, notes = best[0], []
         if self.auto:
-            notes.append(f"{self.key} was not given: searched from {self._x_text(self.lo)} to {self._x_text(self.hi)} "
+            notes.append(f"{self.key} was searched from {self._x_text(self.lo)} to {self._x_text(self.hi)} "
                          f"{self.sw.unit}".rstrip() + ".")
         if max(ys) == min(ys):
             notes.append(f"{key} does not change with {self.key} in this range.")
@@ -453,6 +520,12 @@ class Search:
             return f"{x / _number('1' + self.sw.unit):.6g}"
         except (ValueError, ZeroDivisionError):
             return f"{x:.6g}"
+
+
+def _same(a, b):
+    """The search and the full solution agree."""
+    return all(math.isclose(v, b[k], rel_tol=1e-4, abs_tol=1e-4) for k, v in a.items()
+               if isinstance(v, float) and isinstance(b.get(k), float) and not math.isnan(v) and not math.isnan(b[k]))
 
 
 def _plain(name):

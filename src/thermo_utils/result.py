@@ -9,6 +9,7 @@ class Result:
     title: str
     sections: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
     plot: Callable | None = None
     plot_name: str = "plot"
     data: dict = field(default_factory=dict)

@@ -2,6 +2,7 @@
 
 import itertools
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Callable
@@ -1018,6 +1019,26 @@ def all_vars(model):
 
 # Solver
 
+_NEAR = None
+
+
+@contextmanager
+def searching(solved):
+    """Reuse the solutions kept in solved as starting points, and skip the diagrams."""
+    global _NEAR
+    _NEAR = solved
+    try:
+        yield
+    finally:
+        _NEAR = None
+
+
+def _nearest(key, point):
+    """Solution of the closest point solved before."""
+    past = (_NEAR or {}).get(key)
+    return min(past, key=lambda p: np.sum(np.abs(p[0] - point) / (np.abs(point) + 1e-12)))[1] if past else None
+
+
 _SCALE = {T: 1.0, P: 1e3, V: 1e-3, E: 1e3, S: 10.0, D: 1e-3, MASS_FLOW: 1e-3, POWER: 1.0, VOLUME: 1e-7,
           MASS: 1e-7, ENERGY: 1.0}
 
@@ -1097,8 +1118,13 @@ def _roots(model, fluid, base, unknown, eqs, kinds):
     first = [f(v.guess) for f, v in zip(tr, unknown)]
     rng = np.random.default_rng(0)
     starts = [first] + [list(rng.uniform(lo, hi) * 0.5 + np.array(first) * 0.5) for _ in range(5)]
-    found, xs = [], []
-    for x0 in starts:
+    key = tuple(v.key for v in unknown)
+    point = np.array([v or 0.0 for v in (*base.values(), *eqs.values())], dtype=float)
+    near = _nearest(key, point)
+    if near is not None:
+        starts.insert(0, near)
+    found, xs, zs = [], [], []
+    for i, x0 in enumerate(starts):
         x0 = np.clip(x0, np.array(lo) + 1e-9, np.array(hi) - 1e-9)
         try:
             sol = least_squares(resid, x0, bounds=(lo, hi), x_scale="jac", xtol=1e-14, ftol=1e-14, gtol=1e-14,
@@ -1112,7 +1138,12 @@ def _roots(model, fluid, base, unknown, eqs, kinds):
         if any(np.all(np.abs(vals - o) <= 1e-5 * np.abs(o) + 1e-12) for o in xs):
             continue
         xs.append(vals)
+        zs.append(sol.x)
         found.append(model.evaluate(fluid, p) | {"_params": p, "_x": unknown})
+        if near is not None and i == 0:
+            break
+    if _NEAR is not None and len(found) == 1:
+        _NEAR.setdefault(key, []).append((point, zs[0]))
     return found
 
 
@@ -1154,7 +1185,7 @@ def run(model_id, sub, k=None, cp=None, steps=False, **given):
         heads = ["Process", "", f"q\n{_unit(E)}", f"w\n{_unit(E)}"] + (["ṁ/ṁ_boiler"] if _fractions(model) else [])
         res.tables.append(("Processes", heads, _process_rows(model, out)))
         res.section("Cycle", [_row(v, out, given) for v in extra])
-        res.diagram = diagram(model, fluid, out)
+        res.diagram = diagram(model, fluid, out) if _NEAR is None else None
         res.plot = lambda: _plot(plot_panels(model, fluid, out), res.title)
         res.plot_name = f"{model.id}_{sub.name}"
     for alt in sols[1:]:

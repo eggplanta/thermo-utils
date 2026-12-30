@@ -172,6 +172,8 @@ def show_result(res, calc=None):
         show_diagram(res.diagram)
     for note in res.notes:
         console.print(f"[yellow]• {note}[/yellow]")
+    for warning in res.warnings:
+        console.print(f"[red]• {escape(warning)}[/red]")
 
 
 def _show_sections(res):
@@ -434,7 +436,7 @@ def _read(f, text):
     """Value of a field; keeps the text, and returns the first fluid when a list is typed."""
     value = None
     if f.type == calcs.SUBSTANCE and any(c in text for c in ",;"):
-        for name in reversed(compare.names_in(_CALC[0], text)):
+        for name in reversed(compare.names_in(_CALC[0], text)[0] or [""]):
             value = calcs.parse_value(f, name)
     else:
         value = calcs.parse_value(f, text)
@@ -559,7 +561,7 @@ def _check_cycle(calc, model, out, marked):
     """Errors shown in the form, so nothing typed is lost."""
     if len(marked) > 1:
         raise ValueError(None, f"Type x in only one input (got {', '.join(marked)}).")
-    if marked and (sweep.find(out) or len(compare.names_in(calc, _TEXTS["sub"])) > 1):
+    if marked and (sweep.find(out) or len(compare.names_in(calc, _TEXTS["sub"])[0]) > 1):
         raise ValueError(None, "x needs one fluid and no ranges or lists in the other inputs.")
     given = _given(out) | dict.fromkeys(marked, 1.0)
     n = cycles.values_missing(model, given)
@@ -790,7 +792,7 @@ def run_interactive(calc):
     marked = kwargs.pop("_search", None)
     names = sweep.find(kwargs)
     texts = {f.name: _TEXTS.get(f.name, "") if kwargs.get(f.name) is not None else "" for f in calc.fields}
-    fluids = compare.find(calc, texts)
+    fluids, warnings = compare.find(calc, texts)
     if marked:
         res = _run_marked(calc, kwargs, marked)
     elif fluids:
@@ -803,6 +805,7 @@ def run_interactive(calc):
     if res.data.get("grid") and len(res.plot_y) > 1:
         sweep.set_y(res, select("Show", [(k, k) for k in res.plot_y], res.y))
         console.print()
+    res.warnings += warnings
     show_result(res, calc)
     return res
 
@@ -1203,7 +1206,7 @@ def run(
     decimals: int = typer.Option(None, "--decimals", help="Minimum decimal places shown (2-8, default 4)"),
     details: bool = typer.Option(False, "--details", help="Print the step-by-step calculation log"),
     y: str = typer.Option(None, "--y", help="Sweep or list of fluids: output to plot and tabulate (default eta or COP)"),
-    maximize: str = typer.Option(None, "--max", help="Maximize this output; limits as key=l=value (at most), key=g=value (at least)"),
+    maximize: str = typer.Option(None, "--max", help="Maximize this output; x marks the input to search (P3=x); limits as key=l=value (at most), key=g=value (at least)"),
     minimize: str = typer.Option(None, "--min", help="Minimize this output; same limits as --max"),
 ):
     """Run one calculation without the menu."""
@@ -1232,6 +1235,12 @@ def run(
                 raise typer.Exit(1)
             limits.append(item)
         elif "=" in item:
+            if item.count("=") > 1:
+                try:
+                    optimize.check_limit(calc, item)
+                except ValueError as exc:
+                    console.print(f"[red]Error: {escape(str(exc))}[/red]")
+                    raise typer.Exit(1)
             k, v = item.split("=", 1)
             given[k.strip().lower()] = v
         else:
@@ -1252,9 +1261,17 @@ def run(
     kwargs = {}
     try:
         texts = {f.name: given.pop(f.name.rstrip("_").lower(), "") for f in calc.fields}
-        fluids = compare.find(calc, texts)
+        marked = [f.name for f in calc.fields if f.type in (calcs.QUANTITY, calcs.NUMBER)
+                  and texts[f.name].strip().lower() == "x"]
+        fluids, warnings = compare.find(calc, texts)
+        if len(marked) > 1:
+            raise ValueError(f"x goes in only one input (got {', '.join(n.rstrip('_') for n in marked)})")
+        if marked and not (maximize or minimize):
+            raise ValueError(f"{marked[0].rstrip('_')}=x needs --max <output> or --min <output>")
+        if marked and fluids:
+            raise ValueError(f"{marked[0].rstrip('_')}=x takes one fluid at a time, not a list")
         if not fluids:
-            kwargs = {f.name: calcs.parse_value(f, texts[f.name]) for f in calc.fields}
+            kwargs = {f.name: None if f.name in marked else calcs.parse_value(f, texts[f.name]) for f in calc.fields}
         if given:
             raise ValueError(f"Unknown inputs: {', '.join(given)}")
         if maximize and minimize:
@@ -1272,7 +1289,7 @@ def run(
         elif maximize or minimize:
             limits = [optimize.parse_limit(calc, item) for item in limits]
             with busy("Calculating"):
-                search = optimize.prepare(calc, kwargs, limits, _compute)
+                search = optimize.prepare(calc, kwargs, limits, _compute, *marked)
                 res = search.run(maximize or minimize, "max" if maximize else "min")
         else:
             with busy("Calculating"):
@@ -1280,7 +1297,9 @@ def run(
         if y is not None:
             if not res.plot_y:
                 raise ValueError("--y needs a sweep (e.g. T1=100:50:300C) or a list of fluids")
-            sweep.set_y(res, sweep.match_y(res, y))
+            labels = optimize.labels_of(calc, kwargs, y)
+            sweep.set_y(res, next((n for n in res.plot_y if n in labels), None) or sweep.match_y(res, y))
+        res.warnings += warnings
     except Exception as exc:
         console.print(f"[red]Error: {exc}[/red]")
         raise typer.Exit(1)
