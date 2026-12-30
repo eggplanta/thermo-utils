@@ -155,6 +155,13 @@ class Fluid:
                 pass
         return self.sat(min(p or 0.5 * self.Pc, 0.9 * self.Pc), 1)["h"]
 
+    def saturates(self, t):
+        return bool(t) and max(self.AS.Ttriple(), self.AS.Tmin()) < t < self.AS.T_critical()
+
+    def sat_p(self, t):
+        self.AS.update(self.CP.QT_INPUTS, 0, t)
+        return self.AS.p()
+
     def h_range(self):
         """Lowest liquid and highest gas enthalpy of the EOS."""
         t = max(self.AS.Ttriple(), self.AS.Tmin()) + 0.01
@@ -1110,20 +1117,29 @@ def _is_log(v):
 
 
 # Turbine inlets: enthalpy solved for and its pressure
-TURBINE_IN = {"rankine": {"h3": "P3"}, "rankine-reheat": {"h3": "P3", "h5": "P4"}, "rankine-regen": {"h5": "P5"}}
+TURBINE_IN = {"rankine": {"h3": "P3"}, "rankine-reheat": {"h3": "P3", "h5": "P4"}, "rankine-regen": {"h5": "P5"},
+              "steam-turbine": {"h1": "P1"}}
+SOLVED_H = TURBINE_IN | {"boiler": {"h1": "P1", "h2": "P1"}, "condenser": {"h1": "P1", "h2": "P1"},
+                         "pump": {"h1": "P1"}}
 
 
 def _fit_to_fluid(model, fluid, unknown, known):
-    """Guess and bounds of the turbine inlet enthalpies for this fluid; the ones in the model are for water."""
-    inlets = TURBINE_IN.get(model.id, {})
-    if not inlets or fluid.sub.coolprop == "Water":
+    """Guess and bounds of the enthalpies for this fluid; the ones in the model are for water."""
+    inlets = SOLVED_H.get(model.id, {})
+    if not inlets:
         return unknown
-    lo, hi = fluid.h_range()
+    water = fluid.sub.coolprop == "Water"
+    lo, hi = (None, None) if water else fluid.h_range()
     out = []
     for v in unknown:
         if v.key in inlets:
             p, t = known.get(inlets[v.key]), known.get("T" + v.key[1:])
-            v = replace(v, guess=fluid.vapor_h(p, t), lo=lo, hi=hi)
+            if not water:
+                v = replace(v, guess=fluid.vapor_h(p, t), lo=lo, hi=hi)
+            elif p and t:
+                v = replace(v, guess=fluid.vapor_h(p, t))
+        elif v.key == "P1" and not water and model.id in MODELS and fluid.saturates(known.get("T1")):
+            v = replace(v, guess=fluid.sat_p(known["T1"]))
         out.append(v)
     return out
 
