@@ -171,7 +171,7 @@ class DisplayUnits:
         if not (force or self.follow_typed):
             return
         if name:
-            TYPED[name] = label(unit)
+            TYPED[name] = MARKED.get(name) or label(unit)
         if not force and _norm(unit) in _INPUT_ONLY:
             return
         if hasattr(self, kind) and (force or kind not in _ADOPTED):
@@ -198,6 +198,7 @@ class DisplayUnits:
             setattr(self, k, v)
         _ADOPTED.clear()
         TYPED.clear()
+        MARKED.clear()
         _GIVEN.clear()
         _EXACT.clear()
         _PREFIX[0] = None
@@ -223,6 +224,7 @@ for _e, _s in (("j", "j/(mol·k)"), ("cal", "cal/(mol·k)")):
 
 _ADOPTED = set()
 TYPED = {}
+MARKED = {}
 _GIVEN = set()
 _EXACT = {}
 _BASE = {}

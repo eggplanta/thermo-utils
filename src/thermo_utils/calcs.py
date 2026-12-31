@@ -12,7 +12,7 @@ from thermo_utils.pure import MODELS
 from thermo_utils.units import (
     DIMENSIONLESS, MASS_FLOW, MOLAR_ENERGY, MOLAR_ENTROPY, MOLAR_FLOW, PRESSURE,
     POWER, SPECIFIC_ENERGY, SPECIFIC_ENTROPY, TEMPERATURE, MOLAR_VOLUME, VOLUME_FLOW,
-    _NUMBER, DEFAULT_INPUT_UNITS, display, label, mark_given, parse_quantity, set_molar_mass,
+    _NUMBER, DEFAULT_INPUT_UNITS, MARKED, TYPED, display, label, mark_given, parse_quantity, set_molar_mass, to_si,
 )
 
 SUBSTANCE = "substance"
@@ -58,6 +58,26 @@ class Sweep:
 
 
 MAX_SWEEP = 100
+
+
+def is_marked(f, text):
+    """True for x, the input to optimize; a unit after it (xMPa) is the one of the result."""
+    text = text.strip()
+    if f.type not in (QUANTITY, NUMBER) or text[:1].lower() != "x":
+        return False
+    unit, key = text[1:].strip(), f.name.rstrip("_")
+    MARKED.pop(f.name, None)
+    if not unit:
+        return True
+    if f.type == NUMBER:
+        raise ValueError(f"{key} has no unit: type only x")
+    try:
+        to_si(1.0, unit, f.qkind)
+    except (ValueError, KeyError):
+        raise ValueError(f"{key}={text}: '{unit}' is not a unit of {key}") from None
+    if display.follow_typed:
+        MARKED[f.name] = TYPED[f.name] = label(unit)
+    return True
 
 
 def parse_value(f, text):

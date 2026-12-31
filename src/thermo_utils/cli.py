@@ -722,10 +722,11 @@ def form(rows, check=None):
 def _parse_form(rows, values, check=None):
     out, marked = {}, []
     for key, _, field in rows:
-        if key and check and values[key].strip().lower() == "x":
-            marked.append(key)
-        elif key and values[key].strip():
+        if key and values[key].strip():
             try:
+                if check and calcs.is_marked(field, values[key]):
+                    marked.append(key)
+                    continue
                 out[field.name] = _read(field, values[key])
             except Exception as exc:
                 raise ValueError(key, f"{key}: {exc}")
@@ -1290,8 +1291,7 @@ def run(
     kwargs = {}
     try:
         texts = {f.name: given.pop(f.name.rstrip("_").lower(), "") for f in calc.fields}
-        marked = [f.name for f in calc.fields if f.type in (calcs.QUANTITY, calcs.NUMBER)
-                  and texts[f.name].strip().lower() == "x"]
+        marked = [f.name for f in calc.fields if calcs.is_marked(f, texts[f.name])]
         fluids, warnings = compare.find(calc, texts)
         if len(marked) > 1:
             raise ValueError(f"x goes in only one input (got {', '.join(n.rstrip('_') for n in marked)})")
