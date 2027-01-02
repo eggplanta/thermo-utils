@@ -11,7 +11,7 @@
 
 </div>
 
-**thermo-utils** is a command-line thermodynamics calculator for chemical engineering.
+**thermo-utils** is a command-line (UI coming soon) thermodynamics calculator for chemical engineering.
 It covers pure fluids, heat effects, flow devices, cycles, humid air, mixtures, phase equilibrium, chemical equilibrium and surface phenomena, and is accurate enough for design work.
 You only type the substance name: Tc, Pc, ω, Cp, ΔHf, Psat and the other data come from built-in databanks.
 
